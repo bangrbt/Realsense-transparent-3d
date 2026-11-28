@@ -2,6 +2,45 @@
 
 Dự án dựng hình học ngoài từ nhiều ảnh RGB đã biết tư thế camera. Depth RealSense bổ sung số đo ở những vùng có tín hiệu bề mặt phù hợp. Chương trình xuất mesh PLY/OBJ và đám mây điểm lấy mẫu trên mesh.
 
+## Làm việc trong nhóm
+
+| Người phụ trách | Vai trò | Nhánh làm việc |
+|---|---|---|
+| Chủ repo `bangrbt` | Quản lý repo, phát triển và review | `work/bangrbt` |
+| Kiều Minh Dũng | Phát triển và review | `work/kieu-minh-dung` |
+| Đỗ Việt Anh | Phát triển và review | `work/do-viet-anh` |
+
+`main` lưu phiên bản dùng chung. Mỗi người chỉnh sửa và đẩy code trên nhánh của mình, sau đó mở pull request vào `main`. Mỗi pull request cần ít nhất một thành viên khác có quyền ghi phê duyệt và hoàn tất các trao đổi review trước khi merge. Code thay đổi sau khi được duyệt cần được review lại. Quy tắc bảo vệ `main` áp dụng cho cả chủ repo và chặn force push cùng thao tác xóa nhánh.
+
+Chủ repo mời hai thành viên bằng username GitHub tại **Settings → Collaborators**. Thành viên nhận lời mời trước khi push nhánh và phê duyệt pull request của nhóm.
+
+Sau khi clone, chuyển sang nhánh của mình trước khi chỉnh sửa. Ví dụ dành cho Kiều Minh Dũng.
+
+```bash
+git clone https://github.com/bangrbt/Realsense-transparent-3d.git
+cd Realsense-transparent-3d
+git switch work/kieu-minh-dung
+```
+
+Trước mỗi lần làm việc, cập nhật nhánh và ghép thay đổi mới từ `main`.
+
+```bash
+git pull --ff-only
+git fetch origin
+git merge origin/main
+```
+
+Sau khi sửa và kiểm tra, commit các tệp liên quan rồi đẩy nhánh hiện tại.
+
+```bash
+git status
+git add src/ configs/ tests/
+git commit -m "Mo ta thay doi"
+git push
+```
+
+Điều chỉnh danh sách tệp trong `git add` theo phần mình đã sửa. Trên GitHub, mở **Pull requests → New pull request**, chọn **base `main`** và **compare nhánh của mình**, mô tả thay đổi, ghi kết quả kiểm thử và chọn một người khác review. Người tạo pull request xử lý góp ý, xung đột và đẩy các bản sửa vào cùng nhánh. Khi đủ điều kiện, merge pull request. Các nhánh `work/` được giữ để tiếp tục làm việc và có thể nhận cập nhật bằng các lệnh đồng bộ ở trên.
+
 ## Cài đặt sau khi clone
 
 Môi trường đã thử là Ubuntu 22.04 và Python 3.10. Chạy các lệnh dưới đây trong thư mục repo vừa clone.
