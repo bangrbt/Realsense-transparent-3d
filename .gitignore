@@ -1,0 +1,20 @@
+# Publish only the source and files needed to install and test it.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/src/
+!/scripts/
+!/configs/
+!/tests/
+
+# Generated files inside source directories.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+.DS_Store
+.env
+.env.*
