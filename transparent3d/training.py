@@ -1,0 +1,183 @@
+"""Train our own GlassMaskNet from random weights on explicit manual/synthetic labels."""
+from pathlib import Path
+import csv
+import hashlib
+import shutil
+import cv2
+import numpy as np
+import torch
+from torch.nn import functional as F
+from torch.utils.data import Dataset, DataLoader
+
+from transparent3d.config import select_device
+from transparent3d.networks import GlassMaskNet
+from transparent3d.segmentation import feature_tensor
+from transparent3d.scene import read_json, write_json
+
+
+def build_training_dataset(training_scenes, validation_scenes, output):
+    """Merge reviewed labels with an explicit split by scene, never random frames."""
+    training_scenes = [Path(p).resolve() for p in training_scenes]
+    validation_scenes = [Path(p).resolve() for p in validation_scenes]
+    if set(training_scenes) & set(validation_scenes):
+        raise ValueError('Không dùng cùng phiên ở cả train và validation.')
+    output = Path(output)
+    if (output/'labels.json').exists():
+        raise ValueError('Dataset đích đã tồn tại; chọn thư mục mới để không ghi đè nhãn.')
+    rows = []; seen = {}; split = {'train': [], 'validation': []}
+    for partition, scenes in (('train', training_scenes), ('validation', validation_scenes)):
+        for index, scene in enumerate(scenes):
+            labels = read_json(scene/'labels.json')
+            for stem, annotation in labels.items():
+                if annotation.get('source') != 'manual' or not annotation.get('human_reviewed'):
+                    continue
+                image = scene/'color'/f'{stem}.png'; mask = scene/annotation['path']
+                if not image.is_file() or not mask.is_file():
+                    raise ValueError(f'Thiếu ảnh/nhãn đã gán: {stem}')
+                pixels = cv2.imread(str(image)); labels_image = cv2.imread(str(mask), 0)
+                if pixels is None or labels_image is None or pixels.shape[:2] != labels_image.shape:
+                    raise ValueError(f'Ảnh/nhãn không đọc được hoặc khác kích thước: {stem}')
+                digest = hashlib.sha256(pixels.tobytes()).hexdigest()
+                if digest in seen:
+                    if seen[digest] != partition:
+                        raise ValueError('Có ảnh giống nhau ở train và validation; không tạo dataset bị rò rỉ.')
+                    continue
+                seen[digest] = partition
+                name = f'{partition}_{index:02d}_{stem}'
+                rows.append((name, image, mask, scene)); split[partition].append(name)
+    if not split['train'] or not split['validation']:
+        raise ValueError('Mỗi phần cần ít nhất một nhãn manual đã được người dùng kiểm tra.')
+    (output/'color').mkdir(parents=True, exist_ok=True); (output/'labels').mkdir(exist_ok=True)
+    annotations = {}
+    for name, image, mask, scene in rows:
+        shutil.copy2(image, output/'color'/f'{name}.png'); shutil.copy2(mask, output/'labels'/f'{name}.png')
+        annotations[name] = {'source': 'manual', 'path': f'labels/{name}.png', 'human_reviewed': True,
+                             'origin_scene': str(scene), 'pretrained_weights_used': False}
+        background = scene/'background'/image.name
+        if not background.is_file(): background = scene/'background.png'
+        if background.is_file():
+            (output/'background').mkdir(exist_ok=True)
+            shutil.copy2(background, output/'background'/f'{name}.png')
+    write_json(output/'labels.json', annotations); write_json(output/'split.json', split)
+    return {'train_images': len(split['train']), 'validation_images': len(split['validation']),
+            'note': 'Hold out different physical objects/scenes to test generalization.'}
+
+
+class SegmentationData(Dataset):
+    def __init__(self, size, count=0, seed_offset=0, directory=None, names=None):
+        self.size, self.count, self.seed_offset = size, count, seed_offset
+        self.directory = Path(directory) if directory else None
+        self.names = names
+        self.cache = {}; self.cached_bytes = 0
+        if self.directory:
+            self.labels = read_json(self.directory/'labels.json')
+            self.names = list(names if names is not None else self.labels)
+            for name in self.names:
+                if self.labels[name].get('source') not in ('manual', 'synthetic_ground_truth'):
+                    raise ValueError('Huấn luyện chỉ nhận nhãn manual hoặc synthetic_ground_truth; không tự dùng mask từ model cũ.')
+
+    def __len__(self):
+        return len(self.names) if self.directory else self.count
+
+    def __getitem__(self, index):
+        if index in self.cache: return self.cache[index]
+        background = None
+        if self.directory:
+            name = self.names[index]
+            image = cv2.imread(str(self.directory/'color'/f'{name}.png'))
+            mask = cv2.imread(str(self.directory/self.labels[name]['path']), 0)
+            if image is None or mask is None or mask.shape != image.shape[:2]:
+                raise ValueError(f'Ảnh hoặc nhãn không hợp lệ: {name}')
+            reference = self.directory/'background'/f'{name}.png'
+            if not reference.is_file(): reference = self.directory/'background.png'
+            if reference.is_file(): background = cv2.imread(str(reference))
+        else:
+            from transparent3d.synthetic import segmentation_example
+            image, mask, background = segmentation_example(self.seed_offset+index, self.size, with_background=True)
+            if index % 5 == 0: background = None  # Learn an explicit missing-background mode too.
+        label = cv2.resize(np.float32(mask > 0), (self.size, self.size), interpolation=cv2.INTER_NEAREST)
+        result = torch.tensor(feature_tensor(image, self.size, background)), torch.tensor(label[None])
+        size_bytes = sum(t.numel()*t.element_size() for t in result)
+        if self.cached_bytes+size_bytes <= 128*1024*1024:
+            self.cache[index] = result; self.cached_bytes += size_bytes
+        return result
+
+
+def segmentation_loss(logits, target):
+    probability = logits.sigmoid()
+    intersection = (probability*target).sum((1, 2, 3))
+    dice = (2*intersection+1)/(probability.sum((1, 2, 3))+target.sum((1, 2, 3))+1)
+    return F.binary_cross_entropy_with_logits(logits, target)+(1-dice).mean()
+
+
+def train_mask_model(output, config, device_name, synthetic_count=None, dataset=None, progress=None):
+    device = select_device(device_name)
+    size = int(config.get('image_size', 96)); seed = int(config.get('seed', 17))
+    if size < 32 or int(config['epochs']) < 1:
+        raise ValueError('image_size phải ≥32, epochs phải dương.')
+    if synthetic_count is not None:
+        if synthetic_count < 16:
+            raise ValueError('Cần ít nhất 16 ảnh mô phỏng để chia tập train/validation.')
+        training = SegmentationData(size, synthetic_count, seed_offset=seed*1000)
+        validation = SegmentationData(size, max(16, synthetic_count//5), seed_offset=1000000+seed*1000)
+        data_origin = 'own_procedural_images_only_not_validated_on_real_glass'
+        split = {'training_seeds': [seed*1000, seed*1000+synthetic_count-1],
+                 'validation_seeds': [1000000+seed*1000, 1000000+seed*1000+len(validation)-1]}
+    elif dataset:
+        path = Path(dataset)
+        # Explicit split required: neighbouring views of the same scene are not
+        # an independent test, so never randomly split camera frames silently.
+        split = read_json(path/'split.json')
+        if set(split['train']) & set(split['validation']):
+            raise ValueError('Train và validation không được trùng ảnh.')
+        training = SegmentationData(size, directory=path, names=split['train'])
+        validation = SegmentationData(size, directory=path, names=split['validation'])
+        data_origin = 'explicit_user_labels_and_split_no_claim_of_scene_independence'
+    else:
+        raise ValueError('Chọn dataset gán nhãn hoặc synthetic_count tường minh.')
+    if not len(training) or not len(validation):
+        raise ValueError('Cần cả tập train và validation khác rỗng.')
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == 'cuda' else []):
+        torch.manual_seed(seed); model = GlassMaskNet().to(device)
+    generator = torch.Generator().manual_seed(seed)
+    loader = DataLoader(training, batch_size=config.get('batch_size', 16), shuffle=True, generator=generator)
+    val_loader = DataLoader(validation, batch_size=config.get('batch_size', 16))
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.get('learning_rate', .001))
+    output = Path(output); output.parent.mkdir(parents=True, exist_ok=True)
+    best = -1.; history = []
+    for epoch in range(int(config['epochs'])):
+        model.train(); total = 0.; count = 0
+        for image, target in loader:
+            image, target = image.to(device), target.to(device)
+            loss = segmentation_loss(model(image), target)
+            if not bool(torch.isfinite(loss)):
+                raise ValueError('Loss phân đoạn không hữu hạn.')
+            optimizer.zero_grad(set_to_none=True); loss.backward(); optimizer.step()
+            total += float(loss.detach())*len(image); count += len(image)
+        model.eval(); scores = []
+        with torch.inference_mode():
+            for image, target in val_loader:
+                prediction = model(image.to(device)).sigmoid() > .5
+                truth = target.to(device) > .5
+                intersection = (prediction & truth).sum((1, 2, 3))
+                union = (prediction | truth).sum((1, 2, 3)).clamp_min(1)
+                scores.extend((intersection/union).cpu().tolist())
+        score = float(np.mean(scores))
+        history.append({'epoch': epoch+1, 'loss': total/max(count, 1), 'validation_iou': score})
+        if score > best:
+            best = score
+            pending = output.with_name(output.name+'.pending')
+            torch.save({'format': model.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                        'image_size': size, 'pretrained_weights_used': False, 'trained_from_random_init': True,
+                        'epoch': epoch+1, 'validation_iou': score, 'data_origin': data_origin,
+                        'input_features': ['red', 'green', 'blue', 'canny', 'background_difference'],
+                        'seed': seed}, pending)
+            pending.replace(output)
+        if progress: progress(epoch+1, int(config['epochs']), score)
+    with output.with_suffix('.csv').open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(history[0])); writer.writeheader(); writer.writerows(history)
+    report = {'model': 'own_GlassMaskNet', 'pretrained_weights_used': False, 'device': str(device),
+              'data_origin': data_origin, 'split': split, 'best_validation_iou': best,
+              'training_samples': len(training), 'validation_samples': len(validation), 'settings': config}
+    write_json(output.with_suffix('.json'), report)
+    return report

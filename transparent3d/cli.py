@@ -1,0 +1,171 @@
+"""One entry point for the group's own models and the image-processing workflow."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parser():
+    p = argparse.ArgumentParser(description='Transparent 3D · Tự xây mô hình · Không dùng mạng/trọng số tải sẵn')
+    sub = p.add_subparsers(dest='command', required=True)
+    setup = sub.add_parser('setup', help='Cài thư viện nền tảng; không tải mô hình')
+    doctor = sub.add_parser('doctor', help='Kiểm tra CUDA và gradient renderer tự viết')
+    doctor.add_argument('--camera', action='store_true')
+    board = sub.add_parser('board', help='Xuất bảng ArUco theo kích thước vật lý')
+    board.add_argument('--out', type=Path, default=ROOT/'outputs/aruco_a4.png')
+    studio = sub.add_parser('studio', help='Chụp, gán nhãn và tái tạo trong giao diện của dự án')
+    segment = sub.add_parser('segment', help='Xem từng bước XLA của một ảnh RGB')
+    segment.add_argument('image', type=Path); segment.add_argument('--background', type=Path)
+    segment.add_argument('--roi', nargs=4, type=int, required=True, metavar=('X', 'Y', 'W', 'H'))
+    segment.add_argument('--out', type=Path, required=True)
+    train = sub.add_parser('train', help='Huấn luyện GlassMaskNet từ trọng số ngẫu nhiên')
+    source = train.add_mutually_exclusive_group(required=True)
+    source.add_argument('--synthetic', type=int, help='Số ảnh mô phỏng do dự án tự sinh')
+    source.add_argument('--dataset', type=Path, help='color/, labels.json, split.json do nhóm tạo')
+    train.add_argument('--out', type=Path, default=ROOT/'models/glassmask.pt')
+    train.add_argument('--epochs', type=int); train.add_argument('--batch-size', type=int)
+    dataset = sub.add_parser('dataset', help='Gộp các phiên gán nhãn, chia train/validation theo phiên tường minh')
+    dataset.add_argument('--train-scenes', nargs='+', type=Path, required=True)
+    dataset.add_argument('--validation-scenes', nargs='+', type=Path, required=True)
+    dataset.add_argument('--out', type=Path, required=True)
+    reconstruct = sub.add_parser('reconstruct', help='Tự học ObjectSDF từ RGB/mask và pose đã hiệu chuẩn')
+    reconstruct.add_argument('scene', type=Path); reconstruct.add_argument('--out', type=Path, required=True)
+    reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
+    reconstruct.add_argument('--allow-estimated-poses', action='store_true', help='Thí nghiệm với pose ước lượng, không coi là hiệu chuẩn chuẩn')
+    demo = sub.add_parser('demo', help='Tự tạo ảnh, mask chuẩn và hai vật để kiểm tra toàn quy trình')
+    demo.add_argument('--out', type=Path, default=ROOT/'outputs/scratch_demo')
+    demo.add_argument('--gt-masks', action='store_true', help='Chỉ kiểm tra hình học với mask chuẩn; không đánh giá phân đoạn')
+    export = sub.add_parser('export', help='Trích mesh ở lưới mới từ ObjectSDF của nhóm đã huấn luyện')
+    export.add_argument('checkpoint', type=Path); export.add_argument('--resolution', type=int, default=32)
+    export.add_argument('--out', type=Path, required=True)
+    evaluate = sub.add_parser('evaluate', help='Đánh giá bề mặt với mẫu chuẩn độc lập theo mm')
+    evaluate.add_argument('--mesh', type=Path, required=True); evaluate.add_argument('--reference', type=Path, required=True)
+    evaluate.add_argument('--out', type=Path, required=True)
+    for command in (doctor, studio, train, reconstruct, demo, export):
+        command.add_argument('--device', choices=['cpu', 'cuda'])
+    for command in (reconstruct, demo):
+        command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
+        command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
+    for command in (doctor, board, studio, segment, train, dataset, reconstruct, demo, export, evaluate):
+        command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv if argv is not None else (sys.argv[1:] or ['studio']))
+    if args.command == 'setup':
+        python = ROOT/'.venv/bin/python'
+        if not python.exists():
+            import venv
+            venv.EnvBuilder(with_pip=True).create(ROOT/'.venv')
+        return subprocess.run([str(python), '-m', 'pip', 'install', '-r', str(ROOT/'requirements.txt')], check=False).returncode
+    try:
+        from transparent3d.config import load_config, FitConfig, select_device
+        from transparent3d.scene import write_json
+        config = load_config(args.config)
+        device_name = getattr(args, 'device', None) or config['device']
+        if args.command == 'studio':
+            config['device'] = device_name
+            from transparent3d.studio import launch
+            return launch(config)
+        if args.command == 'doctor':
+            import torch
+            from transparent3d.rendering import soft_silhouette
+            device = select_device(device_name)
+            x = torch.randn(32, 32, device=device); value = x@x
+            vertices = torch.tensor([[-.1, -.1, 1.], [.1, -.1, 1.], [0., .15, 1.]], device=device, requires_grad=True)
+            mask = soft_silhouette(vertices, torch.tensor([[0, 1, 2]], device=device), torch.eye(4, device=device),
+                                   torch.tensor([[80., 0, 24], [0, 80., 24], [0, 0, 1.]], device=device), (48, 48))
+            mask.sum().backward()
+            valid = bool(torch.isfinite(value).all() and torch.isfinite(vertices.grad).all() and vertices.grad.abs().sum() > 0)
+            if not valid: raise RuntimeError('Phép tính hoặc gradient renderer tự viết thất bại.')
+            report = {'device': str(device), 'torch': torch.__version__, 'pretrained_weights_used': False,
+                      'renderer': 'own_PyTorch', 'gradient_ok': valid,
+                      'gpu': torch.cuda.get_device_name(0) if device.type == 'cuda' else None}
+            if args.camera:
+                from transparent3d.camera import devices
+                report['cameras'] = devices()
+                report['camera_ready'] = bool(report['cameras'])
+            write_json(ROOT/'outputs/scratch_doctor.json', report); print(json.dumps(report, indent=2))
+            return 0 if not args.camera or report['camera_ready'] else 1
+        if args.command == 'board':
+            import cv2
+            from transparent3d.calibration import RingBoard
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(args.out), RingBoard(config['board']).sheet()): raise OSError('Không lưu được bảng.')
+            print(args.out); return 0
+        if args.command == 'segment':
+            import cv2
+            import numpy as np
+            from transparent3d.segmentation import classical_segment
+            image = cv2.imread(str(args.image))
+            if image is None: raise ValueError('Không đọc được RGB.')
+            background = cv2.imread(str(args.background)) if args.background else None
+            if args.background and background is None: raise ValueError('Không đọc được nền trống.')
+            x, y, w, h = args.roi
+            if min(x, y) < 0 or min(w, h) <= 0 or x+w > image.shape[1] or y+h > image.shape[0]: raise ValueError('ROI vượt ảnh hoặc không hợp lệ.')
+            roi = np.zeros(image.shape[:2], np.uint8); roi[y:y+h, x:x+w] = 255
+            result = classical_segment(image, roi, config['segmentation'], background)
+            args.out.mkdir(parents=True, exist_ok=True)
+            for key in ('mask', 'edges', 'gradient', 'difference', 'threshold', 'overlay'):
+                cv2.imwrite(str(args.out/f'{key}.png'), getattr(result, key))
+            write_json(args.out/'report.json', result.provenance); print(args.out); return 0
+        if args.command == 'train':
+            from transparent3d.training import train_mask_model
+            options = config['training'].copy()
+            if args.epochs is not None: options['epochs'] = args.epochs
+            if args.batch_size is not None: options['batch_size'] = args.batch_size
+            report = train_mask_model(args.out, options, device_name, args.synthetic, args.dataset,
+                                      progress=lambda epoch, total, score: print(f'Epoch {epoch}/{total} · validation IoU {score:.3f}', flush=True))
+            print(json.dumps(report, indent=2)); return 0
+        if args.command == 'dataset':
+            from transparent3d.training import build_training_dataset
+            print(json.dumps(build_training_dataset(args.train_scenes, args.validation_scenes, args.out), indent=2)); return 0
+        if args.command in ('reconstruct', 'demo'):
+            from transparent3d.scene import load_scene
+            from transparent3d.reconstruction import reconstruct
+            options = config['reconstruction'].copy()
+            for key, attribute in [('iterations', 'iterations'), ('grid_resolution', 'grid'), ('image_size', 'image_size')]:
+                if getattr(args, attribute) is not None: options[key] = getattr(args, attribute)
+            if args.no_envelope: options.update(alpha_start=1., alpha_end=1.)
+            if args.no_eikonal: options['eikonal_weight'] = 0.
+            select_device(device_name)
+            if args.command == 'demo':
+                from transparent3d.synthetic import create_scene
+                path = create_scene(args.out/'input')
+                masks = path/'ground_truth_masks' if args.gt_masks else None; checkpoint = None
+            else:
+                path, masks, checkpoint = args.scene, args.masks_dir, args.mask_model
+                if args.allow_estimated_poses: config['allow_estimated_poses'] = True
+            scene = load_scene(path, config, masks, checkpoint, device_name, args.out)
+            mesh, report = reconstruct(scene, FitConfig.from_dict(options), device_name, args.out,
+                                       progress=lambda step, total, score: print(f'{step}/{total} · training IoU {score:.3f}', flush=True))
+            if args.command == 'demo':
+                import open3d as o3d
+                from transparent3d.evaluation import surface_metrics
+                reference = o3d.io.read_triangle_mesh(str(path/'reference.ply'))
+                metrics = surface_metrics(mesh, reference)
+                metrics['input_masks'] = 'ground_truth_geometry_only' if args.gt_masks else 'own_classical_segmentation'
+                write_json(args.out/'evaluation.json', metrics)
+            print(json.dumps({k: report[k] for k in ('device', 'median_iou', 'object_count', 'watertight', 'self_intersecting', 'elapsed_seconds')}, indent=2)); return 0
+        if args.command == 'export':
+            import open3d as o3d
+            from transparent3d.reconstruction import mesh_from_checkpoint
+            mesh = mesh_from_checkpoint(args.checkpoint, args.resolution, device_name)
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            if not o3d.io.write_triangle_mesh(str(args.out), mesh): raise OSError('Không xuất được mesh.')
+            print(args.out); return 0
+        if args.command == 'evaluate':
+            import open3d as o3d
+            from transparent3d.evaluation import surface_metrics
+            result = surface_metrics(o3d.io.read_triangle_mesh(str(args.mesh)), o3d.io.read_triangle_mesh(str(args.reference)))
+            write_json(args.out, result); print(json.dumps(result, indent=2)); return 0
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0

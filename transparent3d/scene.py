@@ -1,0 +1,128 @@
+"""Calibrated scene loading and provenance, without implicit mask/model reuse."""
+from dataclasses import dataclass
+from pathlib import Path
+import hashlib
+import json
+import cv2
+import numpy as np
+
+from transparent3d.geometry import validate_pose, workspace_roi
+from transparent3d.segmentation import classical_segment, LearnedSegmenter
+
+
+@dataclass
+class View:
+    name: str
+    image: np.ndarray
+    mask: np.ndarray
+    pose: np.ndarray
+    provenance: dict
+    pose_source: str = 'calibrated'
+
+
+@dataclass
+class Scene:
+    K: np.ndarray
+    views: list
+    radius: float
+    height: float
+
+
+def intrinsics_matrix(data):
+    K = np.array([[data['fx'], 0., data['cx']], [0., data['fy'], data['cy']], [0., 0., 1.]], np.float64)
+    if not np.isfinite(K).all() or min(K[0, 0], K[1, 1]) <= 0:
+        raise ValueError('Nội tại camera không hợp lệ.')
+    return K
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def write_json(path, value):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding='utf-8')
+
+
+def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None):
+    directory = Path(directory)
+    intrinsics = read_json(directory/'intrinsics.json')
+    K = intrinsics_matrix(intrinsics)
+    records = read_json(directory/'frames.json')
+    if not isinstance(records, list):
+        raise ValueError('frames.json phải là danh sách các view đã ghi.')
+    frame_ids = {r.get('pose_frame_id') for r in records if r.get('pose_valid') and r.get('pose_frame_id')}
+    if len(frame_ids) > 1:
+        raise ValueError('Các view thuộc nhiều hệ tọa độ. Đổi pose về một world frame trước khi ghép.')
+    labels = read_json(directory/'labels.json') if (directory/'labels.json').is_file() else {}
+    radius = float(config['workspace']['radius_m']); height = float(config['workspace']['height_m'])
+    # New captures can record tighter calibrated workspace dimensions explicitly.
+    if (directory/'workspace.json').is_file():
+        volume = read_json(directory/'workspace.json'); radius = float(volume['radius_m']); height = float(volume['height_m'])
+    if min(radius, height) <= 0:
+        raise ValueError('Kích thước vùng quét phải dương.')
+    predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
+    views = []; rejected = {}
+    for record in records:
+        name = record['stem']
+        if not record.get('pose_valid', False):
+            rejected[name] = 'Thiếu pose đã hiệu chuẩn'; continue
+        pose_source = record.get('pose_source') or ('aruco' if record.get('is_aruco_pose') else 'unknown')
+        if (pose_source not in ('aruco', 'calibrated', 'robot_hand_eye', 'synthetic_ground_truth')
+                and not config.get('allow_estimated_poses', False)):
+            rejected[name] = 'Pose chỉ là ước lượng/chưa rõ nguồn; cần hiệu chuẩn hoặc chọn allow-estimated-poses tường minh'; continue
+        pose = validate_pose(record['T_cam_from_world'])
+        image = cv2.imread(str(directory/'color'/f'{name}.png'))
+        if image is None:
+            raise ValueError(f'Thiếu ảnh RGB {name}')
+        roi_path = directory/'roi'/f'{name}.png'
+        roi = cv2.imread(str(roi_path), 0) if roi_path.is_file() else workspace_roi(image.shape[:2], pose, K, radius, height)
+        if record.get('user_box_xywh'):
+            x, y, w, h = map(int, record['user_box_xywh'])
+            selected = np.zeros(image.shape[:2], np.uint8)
+            selected[max(0, y):min(image.shape[0], y+h), max(0, x):min(image.shape[1], x+w)] = 255
+            roi = cv2.bitwise_and(roi, selected)
+        background_path = directory/'background'/f'{name}.png'
+        if not background_path.is_file(): background_path = directory/'background.png'
+        background = cv2.imread(str(background_path)) if background_path.is_file() else None
+        if masks_dir is not None:
+            path = Path(masks_dir)/f'{name}.png'
+            if not path.is_file():
+                raise ValueError(f'Thiếu mask cung cấp tường minh: {path}')
+            mask = cv2.imread(str(path), 0)
+            provenance = {'method': 'explicit_user_mask', 'path': str(path)}
+        elif name in labels and labels[name].get('source') == 'manual':
+            mask = cv2.imread(str(directory/labels[name]['path']), 0)
+            provenance = dict(labels[name], method='user_reviewed_manual_label')
+        elif predictor is not None:
+            mask, provenance = predictor.segment(image, roi, background)
+        else:
+            result = classical_segment(image, roi, config['segmentation'], background)
+            mask, provenance = result.mask, result.provenance
+            if artifacts:
+                target = Path(artifacts)/'features'/name; target.mkdir(parents=True, exist_ok=True)
+                for label, array in [('canny', result.edges), ('sobel', result.gradient),
+                                     ('background_difference', result.difference), ('threshold', result.threshold),
+                                     ('mask', mask), ('overlay', result.overlay)]:
+                    cv2.imwrite(str(target/f'{label}.png'), array)
+        if mask is None or mask.shape != image.shape[:2]:
+            raise ValueError(f'Mask {name} không khớp ảnh RGB.')
+        mask = np.uint8(mask > 0)
+        distortion = np.asarray(intrinsics.get('coeffs', [0.]*5), np.float64)
+        if np.any(distortion):
+            h, w = mask.shape
+            mx, my = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_32FC1)
+            mask = cv2.remap(mask, mx, my, cv2.INTER_NEAREST)
+            image = cv2.remap(image, mx, my, cv2.INTER_LINEAR)
+        if mask.sum() < config['segmentation'].get('min_area', 100):
+            rejected[name] = 'Mask quá nhỏ; kiểm tra ảnh đặc trưng hoặc gán nhãn thủ công'; continue
+        if any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1])):
+            rejected[name] = 'Vật chạm mép ảnh'; continue
+        provenance['mask_sha256'] = hashlib.sha256(mask.tobytes()).hexdigest()
+        views.append(View(name, image, mask, pose, provenance, pose_source))
+    if artifacts:
+        write_json(Path(artifacts)/'input_rejections.json', rejected)
+    if len(views) < 3:
+        reasons = '; '.join(sorted(set(rejected.values())))
+        raise ValueError(f'Chỉ có {len(views)} view hợp lệ, cần ≥3 góc. {reasons}')
+    return Scene(K, views, radius, height)

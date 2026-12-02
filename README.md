@@ -1,140 +1,136 @@
-# realsense-transparent-3d
+# Transparent 3D — mô hình do nhóm tự xây
 
-Dự án dựng hình học ngoài từ nhiều ảnh RGB đã biết tư thế camera. Depth RealSense bổ sung số đo ở những vùng có tín hiệu bề mặt phù hợp. Chương trình xuất mesh PLY/OBJ và đám mây điểm lấy mẫu trên mesh.
+Dự án cho môn **Xử lý ảnh và Thị giác robot**, tái tạo hình học ngoài của vật trong suốt với RealSense D455/D435i. Phần mềm được viết lại trong `transparent3d/`. Không dùng mạng hoặc trọng số có sẵn. Không có tải checkpoint tự động.
 
-## Làm việc trong nhóm
+**RGB + ArUco/PnP → phân đoạn tự viết / nhãn tay / mạng tự huấn luyện → ObjectSDF → Marching Tetrahedra → renderer PyTorch tự viết → tối ưu đa góc → mesh và đám mây điểm.** Raw depth được lưu để phân tích hiện tượng xuyên kính, không dùng làm bề mặt chuẩn.
 
-| Người phụ trách | Vai trò | Nhánh làm việc |
-|---|---|---|
-| Chủ repo `bangrbt` | Quản lý repo, phát triển và review | `work/bangrbt` |
-| Kiều Minh Dũng | Phát triển và review | `work/kieu-minh-dung` |
-| Đỗ Việt Anh | Phát triển và review | `work/do-viet-anh` |
+## Những gì nhóm tự triển khai
 
-`main` lưu phiên bản dùng chung. Mỗi người chỉnh sửa và đẩy code trên nhánh của mình, sau đó mở pull request vào `main`. Mỗi pull request cần ít nhất một thành viên khác có quyền ghi phê duyệt và hoàn tất các trao đổi review trước khi merge. Code thay đổi sau khi được duyệt cần được review lại. Quy tắc bảo vệ `main` áp dụng cho cả chủ repo và chặn force push cùng thao tác xóa nhánh.
-
-Chủ repo mời hai thành viên bằng username GitHub tại **Settings → Collaborators**. Thành viên nhận lời mời trước khi push nhánh và phê duyệt pull request của nhóm.
-
-Sau khi clone, chuyển sang nhánh của mình trước khi chỉnh sửa. Ví dụ dành cho Kiều Minh Dũng.
-
-```bash
-git clone https://github.com/bangrbt/Realsense-transparent-3d.git
-cd Realsense-transparent-3d
-git switch work/kieu-minh-dung
-```
-
-Trước mỗi lần làm việc, cập nhật nhánh và ghép thay đổi mới từ `main`.
-
-```bash
-git pull --ff-only
-git fetch origin
-git merge origin/main
-```
-
-Sau khi sửa và kiểm tra, commit các tệp liên quan rồi đẩy nhánh hiện tại.
-
-```bash
-git status
-git add src/ configs/ tests/
-git commit -m "Mo ta thay doi"
-git push
-```
-
-Điều chỉnh danh sách tệp trong `git add` theo phần mình đã sửa. Trên GitHub, mở **Pull requests → New pull request**, chọn **base `main`** và **compare nhánh của mình**, mô tả thay đổi, ghi kết quả kiểm thử và chọn một người khác review. Người tạo pull request xử lý góp ý, xung đột và đẩy các bản sửa vào cùng nhánh. Khi đủ điều kiện, merge pull request. Các nhánh `work/` được giữ để tiếp tục làm việc và có thể nhận cập nhật bằng các lệnh đồng bộ ở trên.
-
-## Cài đặt sau khi clone
-
-Môi trường đã thử là Ubuntu 22.04 và Python 3.10. Chạy các lệnh dưới đây trong thư mục repo vừa clone.
-
-```bash
-sudo apt-get update
-sudo apt-get install -y python3-venv libgl1 libegl1 libxcb-cursor0 libxkbcommon-x11-0
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt
-```
-
-Repo gồm `src/`, `scripts/`, `configs/`, `tests/`, `requirements.txt`, `README.md` và `.gitignore`. Dữ liệu quét, ảnh kết quả, trọng số mô hình và thư viện bên thứ ba được lưu riêng trên máy người chạy. Các kiểm thử dùng phiên quét thật sẽ tự bỏ qua khi thiếu dữ liệu cục bộ.
-
-Chạy kiểm thử và tạo một phiên quét mô phỏng bằng CPU, không cần camera hoặc tải trọng số.
-
-```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python scripts/test_synthetic_360.py --save-scan data/scans/demo_360_glass
-.venv/bin/python scripts/10_reprocess_scan.py --scan-dir data/scans/demo_360_glass --classical-only
-```
-
-Mở Studio bằng lệnh dưới đây. Sau khi tạo dữ liệu mô phỏng, có thể mở `data/scans/demo_360_glass` từ giao diện để xem thử. Khi thử dựng bằng dữ liệu mô phỏng mà chưa tải mô hình, tắt **Tách đường bao bằng SAM 2.1**.
-
-```bash
-.venv/bin/python scripts/run_studio.py
-```
-
-Để phân đoạn ảnh thật bằng SAM 2.1, tải mô hình một lần khi có mạng. Trọng số được lưu tại `models/`. Có thể chạy bằng CPU hoặc GPU CUDA tùy máy.
-
-```bash
-.venv/bin/python scripts/download_sota_models.py --sam2-only
-```
-
-Với chế độ ước lượng từ một ảnh, tải thêm Depth Anything V2 bằng `.venv/bin/python scripts/00_download_models.py`. Nhánh stereo IR tùy chọn dùng `scripts/download_sota_models.py` để tải thêm mã Fast-FoundationStereo vào `third_party/` và trọng số vào `models/`; cài phụ thuộc theo hướng dẫn của thư viện đó trước khi dùng nhánh này.
-
-Khi test với D455/D435i, kết nối camera qua USB 3 rồi chạy `.venv/bin/python scripts/01_check_d455.py`. Nếu hệ thống báo lỗi quyền USB, quản trị viên cần cài quyền udev RealSense. Các ảnh mẫu của phiên quét cũ cần được chia sẻ riêng trong nhóm.
-
-## Quét bằng camera cố định và bàn xoay
-
-```bash
-.venv/bin/python scripts/run_studio.py
-```
-
-1. Mở phiên mô phỏng đã tạo hoặc kết nối camera và đặt trên chân máy. Bắt đầu với D455 ở khoảng **0,52–0,85 m** và D435i ở **0,28–0,55 m**, tính từ camera tới phần gần nhất của vật. Đây là khoảng thử cho thiết lập trong dự án. Kiểm tra cả vật và mã ArUco có nằm trọn trong ảnh. [Datasheet RealSense D400](https://realsenseai.com/wp-content/uploads/dlm_uploads/2025/08/Intel-RealSense-D400-Series-Datasheet-August-2025.pdf)
-2. Chọn **Xoay vật cùng ArUco Ring 360°**. Xuất bảng A4 từ Studio hoặc chạy `.venv/bin/python scripts/02_generate_board.py`. In đúng tỷ lệ, đo cạnh ô 28 mm, rồi cố định bảng và vật trên cùng bàn xoay. Mã giúp tính trực tiếp tư thế và tỷ lệ ở từng góc. Với vật rộng hoặc cao, đo vật và chỉnh `board.roi_radius_m` và `board.roi_z_max_m` trước khi quét.
-3. Đặt nền mờ cố định và chiếu sáng tán xạ để toàn bộ đường viền kính hiện rõ. Có thể **Chụp nền trống** trước khi đặt vật. Giữ phơi sáng, ánh sáng và bố cục ổn định trong mỗi vòng. Xoay khoảng **15° mỗi lần**, dừng rồi bấm **Space**. Có thể bật **Tự chụp** để lấy các hướng mới trong vòng đầu. Để thấy miệng và vai vật, có thể thu thêm một vòng từ vị trí camera cao hơn với cùng bảng và vị trí đặt vật. Dùng Space ở vòng bổ sung.
-4. Nếu chưa có bảng, chọn **Cam cố định – Xoay vật theo nấc 360°**, khoanh vật trọn vẹn và căn trục bàn đi qua chân vật trước ảnh đầu. Chọn số góc và chiều xoay rồi xoay đúng mỗi nấc, chẳng hạn 24 ảnh ở 15°. Tư thế ở chế độ này dựa trên góc đặt trước. Chụp theo chu kỳ chỉ phù hợp khi chuyển động bàn xoay được đồng bộ.
-5. Bấm **Chạy tái tạo mô hình 3D**. Chọn **Mây điểm Vật 3D** để xem hình học tái tạo. Chế độ **Mây điểm Ảnh chụp (Thô gốc)** hiện số đo của cảm biến, kể cả nền nhìn xuyên kính. Mở từng ảnh đã xử lý để xem mặt nạ và depth chiếu từ mesh. Ảnh mới được lưu trong `data/scans/` khi chụp bằng camera thật ở chế độ đa góc.
-
-Chế độ một góc vẫn có thể xem nhanh ước lượng bề mặt hoặc dựng theo giả thiết tròn xoay. Dùng nó cho bản xem trước. Các phiên cũ có `pose_source: background_pnp` vẫn mở được để dựng lại từ lịch sử tư thế.
-
-## Xử lý lại và đánh giá
-
-```bash
-.venv/bin/python scripts/10_reprocess_scan.py \
-  --scan-dir data/scans/TEN_PHIEN_DA_QUET \
-  --out-dir outputs/kiem_tra_chai
-```
-
-Công cụ dùng SAM 2.1 khi có trọng số, hoặc có thể dùng `--classical-only` để thử tách từ tín hiệu ảnh cổ điển. Với kính yếu tương phản, kiểm tra mask trước khi đánh giá mesh. `--masks-dir` nhận PNG nhị phân cùng kích thước ảnh, có tên theo `stem` trong `frames.json`. Chỉ cần cung cấp các mask muốn thay thế. Ảnh gốc và tư thế đã lưu vẫn giữ nguyên.
-
-`report.json` ghi các góc đã dùng và lý do loại, khoảng trống phương vị lớn nhất, tỷ lệ giao trên hợp của đường bao chiếu lại (IoU), các pixel depth mất hoặc nằm sau bề mặt dự kiến, và số voxel được gọt nhờ depth có đối chứng. `frames_refined.json` lưu tư thế dựng. Trong phiên đa góc, ảnh trong `depth_restored/` chứa bề mặt mesh chiếu về hệ RGB ở vùng vật.
-
-Để đánh giá kích thước thật, đo chiều cao, rộng, đường kính miệng và thành ở các cao độ bằng thước cặp. Với yêu cầu đo bề mặt, dùng mẫu chuẩn CAD hoặc một bản sao được phủ mờ để lấy mesh đối chứng, sau đó tính sai số bề mặt hai chiều (trung vị, P95 và độ phủ ở ngưỡng đã chọn). Nên đo riêng ba trường hợp cùng phiên bản dữ liệu gồm raw TSDF, visual hull và visual hull kèm depth. IoU dùng kiểm tra đường bao. Độ dày, lòng sâu, đáy khuất và độ chính xác theo mm cần số đo đối chứng.
-
-## Thuật toán trong dự án
-
-- Camera thu RGB, depth căn theo RGB và IR nếu thiết bị hỗ trợ. Tư thế được quản lý trong hệ bàn xoay hoặc hệ vật đã lưu. Với phiên camera di chuyển, chương trình chỉ chấp nhận tinh chỉnh tư thế khi sai số đối sánh trên tập kiểm tra giảm và đường bao chiếu của vật khớp hơn.
-- SAM 2.1, đường biên RGB, ảnh nền trống hoặc mask đã chỉnh cung cấp đường bao. Bộ dựng xét độ méo ống kính, bỏ ảnh bị cắt hoặc hướng trùng, gộp các trường khoảng cách chiếu từ mặt nạ để dựng visual hull rồi trích mesh bằng Marching Cubes.
-- Các điểm raw depth cần thuộc vùng có dấu hiệu đo bề mặt, ở trong đường bao và sát giao điểm đầu tiên với hull. Hai góc nhìn khác nhau phải cùng xác nhận một voxel là khoảng trống thì voxel đó mới bị gọt. Nếu việc tinh chỉnh làm lệch đường bao nhiều, chương trình dùng mesh RGB. Với kính không có số đo tin cậy, kết quả vẫn là visual hull. Chiều dày và lòng sâu của ly không được tự suy từ một giả thiết chung.
-
-## Nghiên cứu và mã nguồn đối chiếu
-
-| Phương pháp | Áp dụng vào dự án |
+| Thành phần | Cách thực hiện |
 |---|---|
-| Visual hull, Laurentini 1994 | Hình học ngoài từ đường bao đã hiệu chuẩn. Vùng lõm nằm bên trong tất cả đường bao cần thêm quan sát. [Bài báo](https://ieeexplore.ieee.org/document/273735) |
-| Wu và cộng sự, *Full 3D Reconstruction of Transparent Objects*, SIGGRAPH 2018 | Gần nhất với bố trí bàn xoay. Bắt đầu từ space carving rồi tối ưu mesh bằng các đường tia khúc xạ đo với màn hình mẫu. Phù hợp thử với vật đặc và chỉ số khúc xạ đã biết. [Bài báo và thiết lập](https://vcc.tech/research/2018/FRT) |
-| So sánh đo lường D415/D455/L515, Sensors 2021 | So sánh mesh hai mẫu chuẩn ở khoảng gần 0,5 m bằng cảm biến cố định và xoay mẫu. Đây là đối chứng cho cách bố trí và đo sai số trên mẫu đục. [Bài báo](https://www.mdpi.com/1424-8220/21/22/7770) |
-| GW-Depth, TPAMI 2023 | Thu RGB-D của kính phẳng với D455 và Azure Kinect, dùng đường biên và mặt phẳng lân cận để suy depth kính. Dữ liệu và mã dùng cho kính phẳng; chai cong và lòng ly cần ràng buộc hình học khác. [Bài báo](https://orca.cardiff.ac.uk/id/eprint/161953/), [Mã nguồn](https://github.com/ViktorLiang/GW-Depth) |
-| Cai và cộng sự, *Consistent Depth Prediction*, ICCV 2023 | Thử trên D435i, dự đoán depth nhất quán giữa nhiều ảnh rồi ghép bằng ElasticFusion. Bài báo cho thấy ghép các depth map đơn ảnh có thể lệch hình học dù từng ảnh trông hợp lý. [Bài báo](https://openaccess.thecvf.com/content/ICCV2023/papers/Cai_Consistent_Depth_Prediction_for_Transparent_Object_Reconstruction_from_RGB-D_Camera_ICCV_2023_paper.pdf) |
-| ClearGrasp và TransCG | Hai baseline bổ sung depth trên RGB-D. ClearGrasp dự đoán pháp tuyến và biên che khuất, TransCG có dữ liệu D435 và L515. Dùng để so sánh độ sâu mặt trước giữa các góc. [ClearGrasp](https://github.com/Shreeyak/cleargrasp), [TransCG](https://github.com/galaxies99/transcg), [Thông tin cảm biến TransCG](https://graspnet.net/transcg) |
-| NeTO, ICCV 2023 | Dựng vật trong suốt **đặc** bằng mô hình SDF và tia khúc xạ có xét tự che khuất. Cần bộ ảnh và dữ liệu tia khúc xạ phù hợp. [Bài báo](https://arxiv.org/abs/2303.11219), [Mã nguồn](https://github.com/xxlong0/NeTO) |
-| TNSR, CVPR 2024 | Tinh chỉnh một bề mặt khởi tạo từ RGB đa góc bằng mô hình phản xạ và khúc xạ. Mã nguồn chính thức dùng quy trình huấn luyện hai bước. Là phương án thử khi cần cải thiện vùng lõm. Với camera cố định và bàn xoay, cần kiểm soát nền và ánh sáng vì các thành phần này chuyển động tương đối trong hệ vật. [Bài báo và thiết lập](https://tnsr.rios.ai/), [Mã nguồn](https://github.com/rios/TNSR) |
-| Neural SDF có tham số chiều dày, IEICE 2025 | Dành cho vật rỗng trong suốt, có thử trên kính thật. Mô hình giả sử chiều dày thành đồng đều. Phù hợp làm hướng thử riêng khi cần dựng cả mặt trong và ngoài của ly. [Bài báo](https://search.ieice.org/bin/summary.php?abst=j&category=D&id=j108-d_11_626&lang=E&year=2025) |
+| Phân đoạn cổ điển | Trừ nền LAB có bù lệch phơi sáng, Canny, Sobel, ngưỡng, hình thái học, contour/hole và GrabCut ước lượng GMM từ chính ảnh đang xử lý |
+| `GlassMaskNet` | Mạng encoder/decoder nhỏ tự viết với 5 kênh RGB+Canny+khác nền, Conv/ReLU/pooling/upsampling; mọi trọng số bắt đầu ngẫu nhiên |
+| `ObjectSDF` | MLP 3 lớp tuyến tính, Fourier coordinates, dự đoán SDF và dịch chuyển lưới; học riêng cho từng cảnh từ mask đa góc |
+| Marching Tetrahedra | Tự tạo lưới, bảng trường hợp từ dấu SDF, nội suy zero-crossing và định hướng mặt |
+| Renderer | Tự raster hóa hợp tam giác, xác định contour và tính gradient qua khoảng cách đến cạnh, bằng tensor PyTorch trên CPU/CUDA |
+| Thị giác robot | Bảng ArUco theo mét, PnP/RANSAC, lỗi chiếu lại, hệ tọa độ, chiếu phối cảnh và đánh giá hình học |
 
-Các nghiên cứu khúc xạ ở trên dùng những thiết lập thu ảnh riêng. Để cải thiện lòng ly với D455 hiện có, phép thử đầu tiên là quét cùng hình học ở hai cao độ với bảng định vị và lấy bản đối chứng phủ mờ. Nếu cần dựng nguyên trạng kính, thu thêm ảnh màn hình họa tiết đã hiệu chuẩn để có quan sát về khúc xạ. D435i cho phép bố trí gần hơn cho vật nhỏ, nhưng đổi cảm biến stereo không loại bỏ hiện tượng đo xuyên kính. [Tài liệu RealSense](https://github.com/realsenseai/university-resources/blob/master/level-1-beginner/faq.md)
+OpenCV, PyTorch, RealSense SDK và Open3D là **thư viện nền tảng**. Dự án không phụ thuộc thư viện model zoo hay renderer ngoài. Các mạng, trọng số tải sẵn và toàn bộ mã cũ đã chuyển vào `archive/before_scratch_20261202/` để khôi phục khi cần; bản đang chạy không import thư mục đó. `data/` và `outputs/` cũ được giữ. Thư mục lưu trữ, dữ liệu và checkpoint không đưa lên Git.
 
-## Các công cụ kiểm tra
+## Cài và chạy
+
+Ubuntu 22.04/Python 3.10 là môi trường đã kiểm tra. CUDA dùng các phép toán có sẵn của PyTorch; không cần biên dịch renderer hay cài CUDA Toolkit cho dự án.
+
+```bash
+python3 project.py setup
+python3 project.py doctor --device cuda --camera
+python3 project.py studio
+```
+
+Nếu driver CUDA lỗi, có thể thử `sudo bash scripts/repair_cuda_uvm.sh` khi module UVM không có tác vụ sử dụng. Bộ kiểm tra phải xác nhận gradient renderer hoạt động. Chọn `--device cpu` tường minh khi muốn kiểm tra CPU. Không tự chuyển sang CPU khi đã yêu cầu CUDA.
+
+Các thư viện hệ thống cần cho GUI có thể cài bằng `sudo apt-get install python3-venv libgl1 libegl1 libxcb-cursor0 libxkbcommon-x11-0`. `project.py` tự dùng `.venv` của dự án khi có.
+
+## Quy trình với camera thật
+
+1. Xuất bảng bằng `python3 project.py board`, in A4 **100% Actual size**, kiểm tra thanh 100 mm và cạnh marker 28 mm. Kích thước phải khớp `configs/default.yaml`.
+2. Cố định camera hướng vào vật trên bàn. Với D455 bắt đầu ở khoảng 0,5–0,8 m và đảm bảo cả vật cùng các marker nằm trọn ảnh. Vật phải cố định cùng bảng khi quay.
+3. Mở Studio, kết nối camera, chụp **nền trống** trước khi đặt vật. Giữ camera và ánh sáng ổn định. Khi nền trống có pose bảng, chương trình dùng homography `H = K[r1 r2 t]` để đăng ký phần bảng giấy khi quay, giữ nền phòng đứng yên; nền tham chiếu được lưu riêng theo view. Điều chỉnh ROI vật lý theo cm, khoanh ROI RGB nếu cần. Không đổi cấu hình camera giữa một phiên.
+4. Quay vật cùng bảng khoảng 10–15° mỗi lần và bấm Space. Chỉ view có đủ marker và lỗi chiếu lại nhỏ mới được lưu. Cần ≥3 hướng độc lập; nên thu đủ vòng và thêm cao độ để giảm vùng khuất.
+5. Ở tab phân đoạn, chọn từng ảnh, chạy **Tách bằng XLA**, dùng **Tô vật/Xóa nền** sửa thân kính, quai và lỗ thật rồi **Lưu nhãn đã kiểm tra**. Mask tự động có thể sai với kính yếu tương phản; kiểm tra trước khi đánh giá hình học.
+6. Bấm tái tạo. Model SDF được khởi tạo lại và tự học từ các mask/pose của phiên này. Mesh hiện trong tab 3; kéo chuột để xoay. File nằm ở `PHIEN_QUET/reconstruction/`.
+
+Nếu không có nền trống, XLA dùng tương phản cục bộ và contour; độ tin cậy thường thấp hơn. Trừ nền không giải được mọi trường hợp kính và nền biến đổi. Nhãn tay là nguồn kiểm chứng thiết yếu. Dùng **Phiên mới** trước khi đổi vật hoặc thư mục; dữ liệu cũ vẫn được giữ. Các ảnh/pose cũ vẫn mở được để gán nhãn lại; chương trình không tự dùng mask do các model cũ tạo ra.
+
+## Huấn luyện mô hình phân đoạn riêng
+
+Kiểm tra toàn bộ quy trình huấn luyện từ đầu bằng ảnh mô phỏng do chính dự án sinh, không tải dataset hay trọng số.
+
+```bash
+python3 project.py train --synthetic 512 --epochs 40 --device cuda \
+  --out models/glassmask_procedural.pt
+```
+
+Ảnh mô phỏng chỉ dùng warp nền, tint và đường biên để minh họa trong suốt, chưa mô phỏng quang học đầy đủ. IoU validation trên ảnh mô phỏng **không phải** độ chính xác trên kính D455 thật. Checkpoint minh họa hiện tại được tạo từ trọng số ngẫu nhiên, không phải model tải sẵn.
+
+Để huấn luyện với ảnh thật, gán nhãn bằng GUI trên nhiều vật/phiên. Chọn các phiên train và validation khác nhau, tốt hơn nữa là giữ riêng vật thể kiểm tra.
+
+```bash
+python3 project.py dataset \
+  --train-scenes data/scans/PHIEN_A data/scans/PHIEN_B \
+  --validation-scenes data/scans/PHIEN_C --out data/training
+python3 project.py train --dataset data/training --epochs 100 --device cuda \
+  --out models/glassmask_real.pt
+```
+
+Bộ gom dữ liệu chỉ nhận nhãn `manual` đã được người dùng kiểm tra, chặn trùng phiên và trùng ảnh giữa hai phần. `labels.json` lưu nguồn nhãn, `split.json` lưu danh sách train/validation. Nhãn tự tạo có nguồn `synthetic_ground_truth`. Kết quả cùng vật ở nhiều góc chưa chứng minh tổng quát hóa sang vật mới.
+
+Mạng dùng BCE-with-logits + Dice, lưu checkpoint tốt nhất theo validation cùng CSV/report. Mọi lần `train` đều bắt đầu từ trọng số ngẫu nhiên. Có thể chọn checkpoint của nhóm trong Studio hoặc truyền `--mask-model` khi dựng. Nhãn tay được ưu tiên, không bị mạng tự ghi đè.
+
+## Tái tạo, kiểm chứng và dùng lại model SDF
+
+Chạy toàn quy trình không cần camera: tự tạo RGB có hiệu ứng trong suốt đơn giản, phân đoạn bằng XLA, học SDF và so với hai khối hộp chuẩn.
+
+```bash
+python3 project.py demo --device cuda --iterations 1500 --grid 20 \
+  --image-size 96 --out outputs/demo_scratch
+```
+
+Thêm `--gt-masks` để chỉ kiểm tra hình học bằng mask chuẩn. Khi đó không đánh giá mạng phân đoạn. Tái tạo dữ liệu thật và xuất lại model đã học:
+
+```bash
+python3 project.py reconstruct data/scans/TEN_PHIEN --device cuda \
+  --out outputs/ket_qua
+python3 project.py reconstruct data/scans/TEN_PHIEN --device cuda \
+  --mask-model models/glassmask_real.pt --out outputs/ket_qua_mang_rieng
+python3 project.py export outputs/ket_qua/scene_sdf.pt --resolution 40 \
+  --device cuda --out outputs/mesh_luoi_day_hon.ply
+python3 project.py evaluate --mesh outputs/ket_qua/mesh.ply \
+  --reference /DUONG_DAN/mau_chuan.ply --out outputs/ket_qua/evaluation.json
+```
+
+Pose từ ArUco, hiệu chuẩn robot hoặc dữ liệu chuẩn mới được nhận mặc định. `--allow-estimated-poses` chỉ dành cho thí nghiệm với pose ước lượng; không coi là hiệu chuẩn chuẩn. Không ghép nhiều world frame trong một lần dựng.
+
+Để thử lưới dày hơn sau khi mask/pose đã đúng, thêm `--grid 40 --image-size 144 --iterations 3000`; đây là cấu hình đã chạy kiểm chứng trên CUDA với dữ liệu mô phỏng.
+
+`--masks-dir` chỉ nhận mask được cung cấp tường minh. Người dùng phải kiểm tra nguồn; chương trình không khẳng định mask bên ngoài là nhãn chuẩn. Để đối chứng loss, lặp lại cùng dữ liệu với `--no-envelope`, `--no-eikonal`, giữ nguyên số bước, lưới, seed và nguồn mask. `contour_weight` trong YAML là thí nghiệm phụ của nhóm, mặc định 0 để giữ objective hình học theo bài báo.
+
+File kết quả:
+
+- `scene_sdf.pt`: model **ObjectSDF của cảnh này**, gồm trọng số tự học, tâm/tỉ lệ mét và cấu hình; có thể trích lưới mới bằng `export`.
+- `mesh.ply`, `mesh.obj`, `points.ply`, `objects/`: mesh, đám mây điểm và các thành phần rời, mỗi thành phần 10000 điểm.
+- `features/`: Canny, Sobel, khác nền, ngưỡng, mask và overlay để giải thích bước XLA.
+- `reprojections/`: đường bao quan sát và mesh chiếu lại trên RGB.
+- `loss.csv`, `iou.csv`, `optimization.png`, `report.json`: loss, envelope, IoU huấn luyện, nguồn mask, thiết bị, mesh kín/tự giao và cấu hình.
+- `evaluation.json`: khoảng cách điểm–tam giác hai chiều theo mm, trung vị, P95, precision/recall/F-score ở 1/2/5 mm, không tự căn chỉnh hoặc đổi tỉ lệ để che sai hiệu chuẩn.
+
+IoU đường bao cao chưa chứng minh đúng theo mm. Mẫu chuẩn phải độc lập và cùng hệ tọa độ/đơn vị, ví dụ CAD hoặc bản sao được phủ mờ để quét đối chứng. Raw depth đo xuyên kính không phải ground truth. Silhouette chưa xác định duy nhất chiều dày, lòng ly hoặc vùng lõm khuất. Tăng lưới chỉ tăng độ phân giải biểu diễn, không tự thêm thông tin quan sát.
+
+## Liên hệ TORM và nội dung môn học
+
+Tham khảo [TORM, Qiao và cộng sự, DOI 10.1109/LRA.2025.3632680](https://doi.org/10.1109/LRA.2025.3632680), PDF người dùng cung cấp. Phần hình học theo ý tưởng cầu bao → MLP dự đoán SDF/dịch chuyển → zero-crossing trên lưới tứ diện → render silhouette → tối ưu:
+
+- Eq. 2: `mean((M_render - alpha(t) * M_target)^2)` không cân bằng/trọng số pixel.
+- Eq. 3: alpha giảm tuyến tính từ 3 đến 1 trong 65% số bước; các con số là lựa chọn của nhóm vì bài báo không công bố đủ siêu tham số.
+- Eq. 4: Eikonal lấy gradient **SDF liên tục của mạng** tại điểm zero-crossing bằng autograd, với `create_graph=True`.
+- Eq. 5: tổng mask loss theo các view được chọn và Eikonal có hệ số.
+
+**Khác với bài báo**: nhóm thay toàn bộ khối phân đoạn semantic bằng xử lý ảnh/mạng tự huấn luyện, tự viết renderer khoảng cách contour và không dùng bộ dự đoán gắp có sẵn. Renderer là surrogate có quyết định visibility rời rạc, không phải đạo hàm raster chính xác. Đây là dự án phát triển từ phương pháp TORM, không phải tuyên bố tái lập nguyên bản hay kết quả của tác giả. Không có lệnh điều khiển robot vật lý.
+
+Khi báo cáo môn học, giải thích và đối chứng được từng bước: lọc/biên/ngưỡng/hình thái/đồ thị → dữ liệu gán nhãn → huấn luyện CNN từ đầu → camera/PnP/lỗi chiếu → hệ tọa độ mét → phép chiếu đa góc → trường SDF/gradient → trích mặt → sai số hình học. Ma trận `T_cam_from_world` biến đổi từ bàn/vật sang camera OpenCV; world có z hướng lên, camera có z hướng trước. Để liên hệ robot cần hiệu chuẩn riêng world→robot, không lấy trực tiếp tọa độ camera làm tọa độ robot.
+
+## Kiểm thử và làm việc nhóm
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python scripts/test_synthetic_360.py
-.venv/bin/python scripts/01_check_d455.py
 ```
 
-Các script `03_capture_rgbd.py`, `04_restore_depth.py` và `05_reconstruct_360.py` hỗ trợ quy trình ArUco chạy từng bước. `05_reconstruct_360.py --compare-raw` xuất thêm bản TSDF từ raw depth để đối chứng. Với phiên đã lưu từ Studio, dùng `10_reprocess_scan.py` để dựng và ghi báo cáo trong một lần chạy.
+Các kiểm thử gồm: không import model zoo/tải pretrained, pose/PnP với marker tự dựng, union raster/gradient, tính kín của tứ diện, công thức loss, huấn luyện SDF cải thiện từ cầu, khôi phục model của nhóm, nhãn không rõ nguồn bị từ chối và thao tác gán nhãn/capture. Kiểm thử CUDA cần quyền truy cập GPU trên máy.
+
+| Thành viên | Nhánh |
+|---|---|
+| Chủ repo `bangrbt` | `work/bangrbt` |
+| Kiều Minh Dũng (`kieudung12`) | `work/kieu-minh-dung` |
+| Đỗ Việt Anh | `work/do-viet-anh` |
+
+Mỗi người sửa trên nhánh riêng, mở pull request vào `main`, có thành viên khác review. Chỉ đẩy mã, cấu hình và kiểm thử. Dữ liệu, checkpoint tự huấn luyện, kết quả và bản lưu mã cũ không đưa lên Git. Mã chính ở `transparent3d/`, chỉ một điểm chạy là `project.py`; `scripts/run_studio.py` là cầu nối ngắn cho shortcut desktop cũ.
