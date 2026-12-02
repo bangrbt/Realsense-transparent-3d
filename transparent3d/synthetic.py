@@ -74,25 +74,25 @@ def create_scene(directory, views=12, seed=17):
     first = o3d.geometry.TriangleMesh.create_box(.035, .035, .09).translate((-.055, -.0175, 0))
     second = o3d.geometry.TriangleMesh.create_box(.035, .035, .09).translate((.020, -.0175, 0))
     reference = first+second
-    K = np.array([[320., 0., 120.], [0., 320., 100.], [0., 0., 1.]])
+    K = np.array([[640., 0., 640.], [0., 640., 360.], [0., 0., 1.]])
     poses = [orbit_pose(angle) for angle in np.linspace(0, 2*np.pi, views, endpoint=False)]
-    shapes = [(200, 240)]*views
+    shapes = [(720, 1280)]*views
     masks = list(raycast_silhouettes(reference, zip(shapes, poses), K))
-    background = cv2.resize(background_image(seed, 240), (240, 200))
+    background = cv2.resize(background_image(seed, 1280), (1280, 720))
     cv2.imwrite(str(directory/'background.png'), background)
     records = []; labels = {}
     for i, (pose, mask) in enumerate(zip(poses, masks)):
         name = f'{i:04d}'
         cv2.imwrite(str(directory/'color'/f'{name}.png'), glass_appearance(background, mask, seed+i))
-        cv2.imwrite(str(directory/'depth_raw'/f'{name}.png'), np.zeros((200, 240), np.uint16))
+        cv2.imwrite(str(directory/'depth_raw'/f'{name}.png'), np.zeros((720, 1280), np.uint16))
         cv2.imwrite(str(directory/'ground_truth_masks'/f'{name}.png'), np.uint8(mask)*255)
         records.append({'stem': name, 'pose_valid': True, 'pose_source': 'synthetic_ground_truth',
                         'T_cam_from_world': pose.tolist()})
         labels[name] = {'source': 'synthetic_ground_truth', 'path': f'ground_truth_masks/{name}.png'}
     write_json(directory/'frames.json', records)
     write_json(directory/'labels.json', labels)
-    write_json(directory/'intrinsics.json', {'width': 240, 'height': 200, 'fx': 320., 'fy': 320.,
-                                             'cx': 120., 'cy': 100., 'coeffs': [0.]*5, 'depth_scale': .001})
+    write_json(directory/'intrinsics.json', {'width': 1280, 'height': 720, 'fx': 640., 'fy': 640.,
+                                             'cx': 640., 'cy': 360., 'coeffs': [0.]*5, 'depth_scale': .001})
     write_json(directory/'workspace.json', {'radius_m': .085, 'height_m': .14})
     o3d.io.write_triangle_mesh(str(directory/'reference.ply'), reference)
     return directory

@@ -11,7 +11,7 @@ from torch.utils.data import Dataset, DataLoader
 
 from transparent3d.config import select_device
 from transparent3d.networks import GlassMaskNet
-from transparent3d.segmentation import feature_tensor
+from transparent3d.segmentation import feature_tensor, roi_bounds
 from transparent3d.scene import read_json, write_json
 
 
@@ -54,10 +54,14 @@ def build_training_dataset(training_scenes, validation_scenes, output):
         annotations[name] = {'source': 'manual', 'path': f'labels/{name}.png', 'human_reviewed': True,
                              'origin_scene': str(scene), 'pretrained_weights_used': False}
         background = scene/'background'/image.name
-        if not background.is_file(): background = scene/'background.png'
+        # A global empty image is invalid after moving the camera.
+        # Dataset assembly only copies explicitly paired per-view backgrounds.
         if background.is_file():
             (output/'background').mkdir(exist_ok=True)
             shutil.copy2(background, output/'background'/f'{name}.png')
+        roi = scene/'roi'/image.name
+        if roi.is_file():
+            (output/'roi').mkdir(exist_ok=True); shutil.copy2(roi,output/'roi'/f'{name}.png')
     write_json(output/'labels.json', annotations); write_json(output/'split.json', split)
     return {'train_images': len(split['train']), 'validation_images': len(split['validation']),
             'note': 'Hold out different physical objects/scenes to test generalization.'}
@@ -91,6 +95,15 @@ class SegmentationData(Dataset):
             reference = self.directory/'background'/f'{name}.png'
             if not reference.is_file(): reference = self.directory/'background.png'
             if reference.is_file(): background = cv2.imread(str(reference))
+            roi_path = self.directory/'roi'/f'{name}.png'
+            if roi_path.is_file():
+                roi = cv2.imread(str(roi_path),0)
+                if roi is None or roi.shape != image.shape[:2]: raise ValueError('ROI huấn luyện không khớp ảnh.')
+                x0,y0,x1,y1 = roi_bounds(roi)
+                outside = mask.copy(); outside[y0:y1,x0:x1] = 0
+                if outside.any(): raise ValueError('ROI huấn luyện cắt mất nhãn vật.')
+                image = image[y0:y1,x0:x1]; mask = mask[y0:y1,x0:x1]
+                if background is not None: background = background[y0:y1,x0:x1]
         else:
             from transparent3d.synthetic import segmentation_example
             image, mask, background = segmentation_example(self.seed_offset+index, self.size, with_background=True)

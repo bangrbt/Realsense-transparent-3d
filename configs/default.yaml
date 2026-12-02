@@ -2,16 +2,9 @@
 device: cuda
 allow_estimated_poses: false # Không dùng pose suy từ depth một ảnh như thể đã hiệu chuẩn
 camera:
-  width: 848
-  height: 480
+  width: 1280
+  height: 720
   fps: 30
-board:
-  columns: 5
-  rows: 7
-  marker_size_m: 0.028
-  gap_m: 0.008
-  min_markers: 4
-  max_reprojection_px: 2.5
 workspace:
   radius_m: 0.06
   height_m: 0.20
@@ -23,9 +16,9 @@ segmentation:
   closing_size: 5
   # No checkpoint is loaded unless explicitly selected by the user.
 reconstruction:
-  grid_resolution: 24
-  image_size: 96
-  iterations: 1500
+  grid_resolution: 32
+  image_size: 128
+  iterations: 2500
   learning_rate: 0.001
   batch_views: 2
   alpha_start: 3.0
@@ -34,6 +27,8 @@ reconstruction:
   eikonal_weight: 0.02
   contour_weight: 0.0
   seed: 17
+  crop_to_volume: true # Giữ chi tiết vật nhỏ; chiếu đúng K của vùng chứa toàn lưới
+  holdout_stride: 5 # ≥10 views: mỗi góc thứ 5 chỉ dùng đánh giá
 training:
   image_size: 96
   batch_size: 16

@@ -9,27 +9,48 @@ import numpy as np
 import torch
 
 from transparent3d.config import FitConfig, select_device
+from transparent3d.geometry import project
 from transparent3d.networks import ObjectSDF, eikonal_loss
 from transparent3d.tetrahedra import Tetrahedra
 from transparent3d.rendering import project_vertices, hard_silhouette, soft_silhouette
-from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes
+from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes, component_diagnostics
 from transparent3d.scene import write_json
+from transparent3d.quality import capture_quality
 
 
 def mask_mse(prediction, target, alpha):
     return (prediction-alpha*target).square().mean()
 
 
-def training_view(view, K, size, device):
-    h, w = view.mask.shape
+def training_view(view, K, size, device, bounds=None):
+    full_h, full_w = view.mask.shape
+    x0, y0, x1, y1 = 0, 0, full_w, full_h
+    if bounds is not None:
+        center, extent = bounds
+        corners = np.array(np.meshgrid(*[[-extent,extent]]*3)).reshape(3,-1).T+center
+        pixels, z = project(corners,view.pose,K)
+        if (z>.02).all():
+            lower,upper = pixels.min(0),pixels.max(0)
+            # Include all target foreground, including masks exceeding the workspace.
+            yy,xx = np.nonzero(view.mask)
+            if len(xx):
+                lower = np.minimum(lower,[xx.min(),yy.min()]); upper = np.maximum(upper,[xx.max()+1,yy.max()+1])
+            margin = max(8., .06*float(np.max(upper-lower)))
+            x0,y0 = np.maximum(np.floor(lower-margin),[0,0]).astype(int)
+            x1,y1 = np.minimum(np.ceil(upper+margin),[full_w,full_h]).astype(int)
+            if x1<=x0 or y1<=y0: x0,y0,x1,y1 = 0,0,full_w,full_h
+    cropped = view.mask[y0:y1,x0:x1]
+    h,w = cropped.shape
     ratio = min(1., size/max(h, w))
     width, height = max(1, round(w*ratio)), max(1, round(h*ratio))
-    intrinsic = K.copy(); sx, sy = width/w, height/h
+    intrinsic = K.copy(); intrinsic[0,2] -= x0; intrinsic[1,2] -= y0
+    sx, sy = width/w, height/h
     intrinsic[0] *= sx; intrinsic[1] *= sy
     intrinsic[0, 2] += .5*sx-.5; intrinsic[1, 2] += .5*sy-.5
-    target = cv2.resize(view.mask.astype(np.float32), (width, height), interpolation=cv2.INTER_NEAREST)
+    target = cv2.resize(cropped.astype(np.float32), (width, height), interpolation=cv2.INTER_NEAREST)
     distance = cv2.distanceTransform(np.uint8(target < .5), cv2.DIST_L2, 5)
-    return {'pose': torch.tensor(view.pose, dtype=torch.float32, device=device),
+    return {'crop_xywh': [int(x0),int(y0),int(w),int(h)], 'full_image_area_weight':float(w*h/(full_w*full_h)),
+            'pose': torch.tensor(view.pose, dtype=torch.float32, device=device),
             'K': torch.tensor(intrinsic, dtype=torch.float32, device=device), 'shape': (height, width),
             'target': torch.tensor(target, device=device),
             'distance': torch.tensor(distance/max(height, width), device=device)}
@@ -81,14 +102,17 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             retained.append(i)
     if len(retained) < 3:
         raise ValueError('Ít hơn ba hướng camera độc lập, không thể tối ưu đa góc.')
-    views = [training_view(scene.views[i], scene.K, config.image_size, device) for i in retained]
+    heldout = retained[config.holdout_stride-1::config.holdout_stride] if config.holdout_stride and len(retained) >= 10 else []
+    training = [i for i in retained if i not in heldout]
+    center = np.array([0.,0.,scene.height*.5],np.float32)
+    scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
+    bounds = (center,scale*(1+.4/config.grid_resolution)) if config.crop_to_volume else None
+    views = [training_view(scene.views[i],scene.K,config.image_size,device,bounds) for i in training]
     grid = Tetrahedra(config.grid_resolution, device)
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == 'cuda' else []):
         torch.manual_seed(config.seed)
         model = ObjectSDF(2/config.grid_resolution).to(device)
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
-    center = np.array([0., 0., scene.height*.5], np.float32)
-    scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
     center_t = torch.tensor(center, device=device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     rng = np.random.default_rng(config.seed)
@@ -114,8 +138,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         for i in selected:
             view = views[i]
             prediction = soft_silhouette(world, faces, view['pose'], view['K'], view['shape'], sigma)
-            terms.append(mask_mse(prediction, view['target'], config.alpha(iteration)))
-            contours.append((prediction*view['distance']).mean())
+            terms.append(view['full_image_area_weight']*mask_mse(prediction,view['target'],config.alpha(iteration)))
+            contours.append(view['full_image_area_weight']*(prediction*view['distance']).mean())
         mask_loss = torch.stack(terms).sum()
         contour_loss = torch.stack(contours).sum()
         regularizer = eikonal_loss(model, surface)
@@ -139,7 +163,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     for view, predicted in zip(scene.views, masks):
         truth = view.mask > 0
         iou = float((truth & predicted).sum()/max((truth | predicted).sum(), 1))
-        per_view[view.name] = {'iou': iou, 'segmentation': view.provenance, 'pose_source': view.pose_source}
+        per_view[view.name] = {'iou': iou, 'segmentation': view.provenance, 'pose_source': view.pose_source, 'pose_quality': view.pose_quality,
+                               'split': 'held_out_view' if view.name in {scene.views[i].name for i in heldout}
+                               else ('train' if view.name in {scene.views[i].name for i in training} else 'duplicate_direction_not_trained')}
         folder = directory/'reprojections'; folder.mkdir(exist_ok=True)
         overlay = view.image.copy()
         for binary, color in ((truth, (255, 220, 0)), (predicted, (0, 110, 255))):
@@ -162,21 +188,31 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     for filename, rows in (('loss.csv', history), ('iou.csv', iou_history)):
         with (directory/filename).open('w', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
-    ious = [value['iou'] for value in per_view.values()]
-    report = {'model': 'ObjectSDF_from_random_initialization', 'device': str(device),
+    ious = [value['iou'] for value in per_view.values() if value['split'] == 'train']
+    test_ious = [value['iou'] for value in per_view.values() if value['split'] == 'held_out_view']
+    report = {'capture_quality': capture_quality([v.pose for v in scene.views],scene.height),
+              'model': 'ObjectSDF_from_random_initialization', 'device': str(device),
               'pretrained_weights_used': False, 'renderer': 'own_torch_edge_distance_surrogate',
               'reference': 'TORM Eq. 2–5, DOI 10.1109/LRA.2025.3632680',
               'differences_from_paper': ['Project classical/own-trained segmentation replaces Grounding DINO and SAM',
                                          'Project PyTorch silhouette gradient surrogate',
-                                         'Fourier features, MLP width and optimizer settings are project choices'],
+                                         'Fourier features, MLP width and optimizer settings are project choices',
+                                         'Optional bounded-volume crop, with area weighting; sampling and soft tails differ from full-image loss'],
               'iterations': config.iterations, 'elapsed_seconds': round(time.perf_counter()-started, 3),
               'settings': config.to_dict(), 'per_view': per_view, 'median_iou': float(np.median(ious)),
               'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': gap,
               'watertight': mesh.is_watertight(), 'self_intersecting': mesh.is_self_intersecting(),
-              'object_count': len(objects), 'optimizer_backtracks': retries,
+              'object_count': len(objects), 'components': component_diagnostics(objects), 'optimizer_backtracks': retries,
               'workspace_edge_touched': bool(np.any(np.abs((vertices-center)/scale) > .98)),
               'extent_mm': (np.ptp(np.asarray(mesh.vertices), axis=0)*1000).tolist(),
-              'training_views': [scene.views[i].name for i in retained], 'independent_test_views': [],
+              'training_views': [scene.views[i].name for i in training],
+              'training_crops_xywh': {scene.views[i].name:v['crop_xywh'] for i,v in zip(training,views)},
+              'independent_test_views': [scene.views[i].name for i in heldout],
+              'heldout_mean_iou': float(np.mean(test_ious)) if test_ious else None,
+              'heldout_median_iou': float(np.median(test_ious)) if test_ious else None,
+              'evaluation_scope': 'Unseen camera views of this scene, not unseen-object generalization',
+              'pose_sources': sorted({v.pose_source for v in scene.views}),
+              'contains_estimated_poses': any(v.pose_source not in ('calibrated','robot_hand_eye','synthetic_ground_truth') for v in scene.views),
               'note': 'Training silhouette IoU is not metric accuracy. Inner cavities and thickness are not observed.'}
     write_json(directory/'report.json', report)
     _plot_history(directory, history, iou_history)

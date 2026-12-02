@@ -16,8 +16,11 @@ def parser():
     setup = sub.add_parser('setup', help='Cài thư viện nền tảng; không tải mô hình')
     doctor = sub.add_parser('doctor', help='Kiểm tra CUDA và gradient renderer tự viết')
     doctor.add_argument('--camera', action='store_true')
-    board = sub.add_parser('board', help='Xuất bảng ArUco theo kích thước vật lý')
-    board.add_argument('--out', type=Path, default=ROOT/'outputs/aruco_a4.png')
+    hand_eye = sub.add_parser('hand-eye', help='Giải tay–mắt eye-in-hand từ ≥8 mẫu đo (không cần ArUco)')
+    hand_eye.add_argument('--samples', type=Path, required=True)
+    hand_eye.add_argument('--out', type=Path, required=True)
+    hand_eye.add_argument('--tcp-frame', required=True)
+    hand_eye.add_argument('--world', type=Path, required=True, help='JSON ma trận T_base_from_world 4×4, mét')
     studio = sub.add_parser('studio', help='Chụp, gán nhãn và tái tạo trong giao diện của dự án')
     segment = sub.add_parser('segment', help='Xem từng bước XLA của một ảnh RGB')
     segment.add_argument('image', type=Path); segment.add_argument('--background', type=Path)
@@ -38,7 +41,7 @@ def parser():
     reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
     reconstruct.add_argument('--allow-estimated-poses', action='store_true', help='Thí nghiệm với pose ước lượng, không coi là hiệu chuẩn chuẩn')
     demo = sub.add_parser('demo', help='Tự tạo ảnh, mask chuẩn và hai vật để kiểm tra toàn quy trình')
-    demo.add_argument('--out', type=Path, default=ROOT/'outputs/scratch_demo')
+    demo.add_argument('--out', type=Path, default=ROOT/'outputs/demo')
     demo.add_argument('--gt-masks', action='store_true', help='Chỉ kiểm tra hình học với mask chuẩn; không đánh giá phân đoạn')
     export = sub.add_parser('export', help='Trích mesh ở lưới mới từ ObjectSDF của nhóm đã huấn luyện')
     export.add_argument('checkpoint', type=Path); export.add_argument('--resolution', type=int, default=32)
@@ -50,8 +53,10 @@ def parser():
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
         command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
+        command.add_argument('--holdout-stride', type=int)
+        command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, board, studio, segment, train, dataset, reconstruct, demo, export, evaluate):
+    for command in (doctor, hand_eye, studio, segment, train, dataset, reconstruct, demo, export, evaluate):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     return p
 
@@ -91,14 +96,16 @@ def main(argv=None):
                 from transparent3d.camera import devices
                 report['cameras'] = devices()
                 report['camera_ready'] = bool(report['cameras'])
-            write_json(ROOT/'outputs/scratch_doctor.json', report); print(json.dumps(report, indent=2))
+            write_json(ROOT/'outputs/doctor.json', report); print(json.dumps(report, indent=2))
             return 0 if not args.camera or report['camera_ready'] else 1
-        if args.command == 'board':
-            import cv2
-            from transparent3d.calibration import RingBoard
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            if not cv2.imwrite(str(args.out), RingBoard(config['board']).sheet()): raise OSError('Không lưu được bảng.')
-            print(args.out); return 0
+        if args.command == 'hand-eye':
+            from transparent3d.calibration import calibrate_hand_eye
+            from transparent3d.geometry import validate_pose
+            from transparent3d.scene import read_json
+            result = calibrate_hand_eye(read_json(args.samples))
+            result.update(format='transparent3d-eye-in-hand-v1', tcp_frame=args.tcp_frame,
+                          T_base_from_world=validate_pose(read_json(args.world)).tolist())
+            write_json(args.out,result); print(json.dumps(result,indent=2)); return 0
         if args.command == 'segment':
             import cv2
             import numpy as np
@@ -130,8 +137,9 @@ def main(argv=None):
             from transparent3d.scene import load_scene
             from transparent3d.reconstruction import reconstruct
             options = config['reconstruction'].copy()
-            for key, attribute in [('iterations', 'iterations'), ('grid_resolution', 'grid'), ('image_size', 'image_size')]:
+            for key, attribute in [('iterations', 'iterations'), ('grid_resolution', 'grid'), ('image_size', 'image_size'), ('holdout_stride', 'holdout_stride')]:
                 if getattr(args, attribute) is not None: options[key] = getattr(args, attribute)
+            if args.full_frame: options['crop_to_volume'] = False
             if args.no_envelope: options.update(alpha_start=1., alpha_end=1.)
             if args.no_eikonal: options['eikonal_weight'] = 0.
             select_device(device_name)

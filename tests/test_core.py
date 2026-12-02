@@ -15,15 +15,14 @@ import torch
 from transparent3d.config import FitConfig
 from transparent3d.geometry import orbit_pose, validate_pose
 from transparent3d.networks import ObjectSDF, GlassMaskNet, eikonal_loss
-from transparent3d.rendering import hard_silhouette, soft_silhouette
+from transparent3d.rendering import hard_silhouette, soft_silhouette, project_vertices
 from transparent3d.tetrahedra import Tetrahedra
 from transparent3d.reconstruction import mask_mse, reconstruct, mesh_from_checkpoint
 from transparent3d.segmentation import classical_segment, LearnedSegmenter
-from transparent3d.scene import load_scene, write_json, Scene, View
+from transparent3d.scene import read_json, load_scene, write_json, Scene, View
 from transparent3d.synthetic import create_scene
 from transparent3d.training import segmentation_loss, SegmentationData, build_training_dataset
 from transparent3d.evaluation import surface_metrics, raycast_silhouettes
-from transparent3d.calibration import RingBoard, align_empty_board
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,6 +118,31 @@ class CoreTests(unittest.TestCase):
             cv2.imwrite(str(root/'b/color/0000.png'), np.full((40, 40, 3), 100, np.uint8))
             with self.assertRaises(ValueError): build_training_dataset([root/'a'], [root/'b'], root/'leaked')
 
+
+    def test_training_preserves_paired_roi_and_never_reuses_moving_camera_global_background(self):
+        from transparent3d.training import SegmentationData
+        with TemporaryDirectory() as folder:
+            root = Path(folder); scenes=[]
+            for i in range(2):
+                scene = root/f's{i}'; (scene/'color').mkdir(parents=True); (scene/'labels').mkdir(); (scene/'roi').mkdir()
+                image = np.full((120,160,3),90+i*20,np.uint8)
+                image[35:85,55:105] = [120,160,190]
+                mask = np.zeros((120,160),np.uint8); mask[35:85,55:105] = 255
+                roi = np.zeros_like(mask); roi[25:95,45:115] = 255
+                cv2.imwrite(str(scene/'color/a.png'),image); cv2.imwrite(str(scene/'labels/a.png'),mask)
+                cv2.imwrite(str(scene/'roi/a.png'),roi)
+                cv2.imwrite(str(scene/'background.png'),np.zeros_like(image))
+                write_json(scene/'labels.json',{'a':{'source':'manual','human_reviewed':True,'path':'labels/a.png'}})
+                scenes.append(scene)
+            target=root/'dataset'; build_training_dataset([scenes[0]],[scenes[1]],target)
+            names=read_json(target/'split.json')['train']
+            self.assertTrue((target/'roi'/f'{names[0]}.png').is_file())
+            self.assertFalse((target/'background').exists())
+            tensor,label=SegmentationData(96,directory=target,names=names)[0]
+            self.assertEqual(tuple(tensor.shape),(5,96,96))
+            self.assertTrue(torch.all(tensor[4]==0))
+            self.assertGreater(float(label.mean()),.25)
+
     def test_sdf_initialization_and_checkpoint_surface_roundtrip(self):
         model = ObjectSDF(.25)
         points = torch.tensor([[.3, .4, 0.], [.6, 0, .8]])
@@ -139,30 +163,6 @@ class CoreTests(unittest.TestCase):
         self.assertLess(result['p95_mm'], .001)
         moved = o3d.geometry.TriangleMesh(mesh).translate((.02, 0, 0))
         self.assertGreater(surface_metrics(moved, mesh, samples=500)['p95_mm'], 19.)
-
-    def test_calibration_recovers_pose_from_rendered_markers_without_depth(self):
-        board = RingBoard({}); K = np.array([[800., 0, 450], [0, 800., 350], [0, 0, 1.]])
-        pose = orbit_pose(.7, .45, .4, 0.)
-        rotation = cv2.Rodrigues(pose[:3, :3])[0]; translation = pose[:3, 3]
-        image = np.full((700, 900), 255, np.uint8)
-        source = np.array([[0, 0], [139, 0], [139, 139], [0, 139]], np.float32)
-        for label, corners in board.corners.items():
-            pixels = cv2.projectPoints(corners, rotation, translation, K, np.zeros(5))[0].reshape(4, 2).astype(np.float32)
-            transform = cv2.getPerspectiveTransform(source, pixels)
-            marker = cv2.aruco.generateImageMarker(board.dictionary, label, 140)
-            projected = cv2.warpPerspective(marker, transform, (900, 700), flags=cv2.INTER_NEAREST, borderValue=255)
-            image = np.minimum(image, projected)
-        estimate, report, _ = board.estimate(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), K)
-        self.assertIsNotNone(estimate)
-        self.assertLess(report['reprojection_px'], 1.)
-        np.testing.assert_allclose(estimate[:3, 3], pose[:3, 3], atol=.003)
-
-    def test_empty_board_homography_preserves_identity_without_moving_room(self):
-        image = np.random.default_rng(3).integers(0, 255, (100, 120, 3), dtype=np.uint8)
-        K = np.array([[100., 0, 60.], [0, 100., 50.], [0, 0, 1.]])
-        pose = orbit_pose(.4, .4, .3, 0.)
-        registered = align_empty_board(image, pose, pose, K)
-        np.testing.assert_array_equal(registered, image)
 
     def test_scene_loader_ignores_legacy_masks_unless_explicitly_provided(self):
         with TemporaryDirectory() as folder:
@@ -212,6 +212,44 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(mesh.is_watertight())
             restored = mesh_from_checkpoint(Path(folder)/'scene_sdf.pt', 10)
             np.testing.assert_allclose(np.asarray(restored.vertices), np.asarray(mesh.vertices), atol=1e-8)
+
+
+    def test_heldout_camera_views_never_enter_geometry_optimization(self):
+        from unittest.mock import patch
+        K = np.array([[180.,0,60.],[0,180.,50.],[0,0,1.]])
+        poses = [orbit_pose(a) for a in np.linspace(0,2*np.pi,10,endpoint=False)]
+        truth = o3d.geometry.TriangleMesh.create_box(.045,.04,.09).translate((-.0225,-.02,0))
+        masks = list(raycast_silhouettes(truth,[((100,120),p) for p in poses],K))
+        views = [View(str(i),np.zeros((100,120,3),np.uint8),np.uint8(mask),pose,{'method':'synthetic_ground_truth'})
+                 for i,(pose,mask) in enumerate(zip(poses,masks))]
+        from transparent3d.reconstruction import training_view
+        names = []
+        def observed(view,*args):
+            names.append(view.name); return training_view(view,*args)
+        with TemporaryDirectory() as folder, patch('transparent3d.reconstruction.training_view',side_effect=observed):
+            mesh,report = reconstruct(Scene(K,views,.065,.13),FitConfig(grid_resolution=6,image_size=32,iterations=1),'cpu',folder)
+        self.assertEqual(report['independent_test_views'],['4','9'])
+        self.assertNotIn('4',names); self.assertNotIn('9',names)
+        self.assertEqual(set(names),set(report['training_views']))
+        self.assertIsNotNone(report['heldout_mean_iou'])
+        self.assertEqual(report['per_view']['4']['split'],'held_out_view')
+
+
+    def test_volume_crop_preserves_metric_projection_and_increases_object_pixels(self):
+        from transparent3d.reconstruction import training_view
+        K = np.array([[320.,0,320.],[0,320.,180.],[0,0,1.]])
+        pose = orbit_pose(.8,.7,.4,0)
+        box = o3d.geometry.TriangleMesh.create_box(.04,.04,.09).translate((-.02,-.02,0))
+        mask = next(raycast_silhouettes(box,[((360,640),pose)],K))
+        view = View('crop',np.zeros((360,640,3),np.uint8),np.uint8(mask),pose,{})
+        full = training_view(view,K,128,'cpu')
+        cropped = training_view(view,K,128,'cpu',(np.array([0.,0.,.06]),.12))
+        self.assertGreater(float(cropped['target'].sum()),float(full['target'].sum())*2)
+        predicted = hard_silhouette(project_vertices(torch.tensor(np.asarray(box.vertices),dtype=torch.float32),
+            cropped['pose'],cropped['K']),torch.tensor(np.asarray(box.triangles),dtype=torch.int64),cropped['shape'])
+        truth = cropped['target']>.5
+        self.assertGreater(float((predicted&truth).sum()/(predicted|truth).sum()),.9)
+        self.assertLess(cropped['full_image_area_weight'],.5)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'Requires GPU access outside sandbox')
     def test_custom_cuda_renderer_backpropagates(self):

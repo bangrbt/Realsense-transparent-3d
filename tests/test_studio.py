@@ -64,5 +64,45 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(record['source'], 'manual'); self.assertTrue(record['human_reviewed'])
         self.assertFalse(record['pretrained_weights_used']); self.assertTrue((self.root/record['path']).is_file())
 
+    def test_capture_without_fiducials_keeps_estimated_pose_and_same_view_background_only(self):
+        import time
+        from transparent3d.geometry import orbit_pose
+        self.window.intrinsics = {'fx':180.,'fy':180.,'cx':80.,'cy':60.,'width':160,'height':120}
+        self.window.pose = orbit_pose(0)
+        self.window.pose_report = {'inliers':80,'reprojection_rms_px':.4}
+        self.window.frame = {'color':np.full((120,160,3),130,np.uint8),
+                             'depth':np.full((120,160),600,np.uint16),
+                             'frame_number':1,'host_timestamp_unix':time.time()}
+        self.window.background = self.window.frame['color'].copy()
+        self.window.background_pose = orbit_pose(1.)
+        self.window.capture()
+        self.assertEqual(len(self.window.records),1)
+        self.assertEqual(self.window.records[0]['pose_source'],'rgbd_background_estimated')
+        self.assertFalse(self.window.records[0]['background_same_view'])
+        self.assertFalse((self.root/'background.png').exists())
+        self.assertFalse((self.root/'background/0000.png').exists())
+        self.assertTrue((self.root/'capture_quality.json').is_file())
+        self.window.frame['frame_number'] = 2
+        self.window.frame['host_timestamp_unix'] = time.time()-5
+        self.window.pose = orbit_pose(1.)
+        self.window.capture()
+        self.assertEqual(len(self.window.records),1)
+
+    def test_tracking_failure_clears_pose_and_never_saves_previous_frame_pose(self):
+        import time
+        from transparent3d.geometry import orbit_pose
+        class Camera:
+            def read(self):
+                return {'color':np.zeros((120,160,3),np.uint8),'depth':np.zeros((120,160),np.uint16),
+                        'frame_number':1,'host_timestamp_unix':time.time()}
+            def stop(self): pass
+        class Tracker:
+            def track(self,*args): raise ValueError('tracking lost')
+        self.window.camera = Camera(); self.window.tracker = Tracker()
+        self.window.pose = orbit_pose(0)
+        self.window.update_frame(); self.window.capture()
+        self.assertIsNone(self.window.pose)
+        self.assertEqual(self.window.records,[])
+
 
 if __name__ == '__main__': unittest.main()

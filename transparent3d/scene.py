@@ -1,8 +1,9 @@
 """Calibrated scene loading and provenance, without implicit mask/model reuse."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import hashlib
 import json
+import tempfile
 import cv2
 import numpy as np
 
@@ -18,6 +19,7 @@ class View:
     pose: np.ndarray
     provenance: dict
     pose_source: str = 'calibrated'
+    pose_quality: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -41,7 +43,19 @@ def read_json(path):
 
 def write_json(path, value):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding='utf-8')
+    payload = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,prefix='.'+path.name,suffix='.tmp',delete=False) as stream:
+            temporary = Path(stream.name); stream.write(payload)
+        temporary.replace(path)
+    finally:
+        if temporary is not None: temporary.unlink(missing_ok=True)
+
+
+def write_image(path, image):
+    path = Path(path); path.parent.mkdir(parents=True,exist_ok=True)
+    if not cv2.imwrite(str(path),image): raise OSError(f"Không lưu được ảnh: {path}")
 
 
 def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None):
@@ -51,6 +65,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     records = read_json(directory/'frames.json')
     if not isinstance(records, list):
         raise ValueError('frames.json phải là danh sách các view đã ghi.')
+    names = [r['stem'] for r in records]
+    if len(set(names)) != len(names) or any(Path(n).name != n or n in ('.', '..') for n in names):
+        raise ValueError('Tên view phải duy nhất và không chứa đường dẫn.')
     frame_ids = {r.get('pose_frame_id') for r in records if r.get('pose_valid') and r.get('pose_frame_id')}
     if len(frame_ids) > 1:
         raise ValueError('Các view thuộc nhiều hệ tọa độ. Đổi pose về một world frame trước khi ghép.')
@@ -67,10 +84,12 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         name = record['stem']
         if not record.get('pose_valid', False):
             rejected[name] = 'Thiếu pose đã hiệu chuẩn'; continue
-        pose_source = record.get('pose_source') or ('aruco' if record.get('is_aruco_pose') else 'unknown')
-        if (pose_source not in ('aruco', 'calibrated', 'robot_hand_eye', 'synthetic_ground_truth')
+        pose_source = record.get('pose_source', 'unknown')
+        if (pose_source not in ('calibrated', 'robot_hand_eye', 'synthetic_ground_truth')
                 and not config.get('allow_estimated_poses', False)):
             rejected[name] = 'Pose chỉ là ước lượng/chưa rõ nguồn; cần hiệu chuẩn hoặc chọn allow-estimated-poses tường minh'; continue
+        if record.get('pose_quality',{}).get('loop_consistency_ok') is False:
+            rejected[name] = 'Tracking nền không nhất quán khi khép vòng; cần quét lại hoặc hiệu chuẩn robot'; continue
         pose = validate_pose(record['T_cam_from_world'])
         image = cv2.imread(str(directory/'color'/f'{name}.png'))
         if image is None:
@@ -83,7 +102,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             selected[max(0, y):min(image.shape[0], y+h), max(0, x):min(image.shape[1], x+w)] = 255
             roi = cv2.bitwise_and(roi, selected)
         background_path = directory/'background'/f'{name}.png'
-        if not background_path.is_file(): background_path = directory/'background.png'
+        if not background_path.is_file() and pose_source == 'synthetic_ground_truth': background_path = directory/'background.png'
         background = cv2.imread(str(background_path)) if background_path.is_file() else None
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
@@ -119,7 +138,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1])):
             rejected[name] = 'Vật chạm mép ảnh'; continue
         provenance['mask_sha256'] = hashlib.sha256(mask.tobytes()).hexdigest()
-        views.append(View(name, image, mask, pose, provenance, pose_source))
+        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{})))
     if artifacts:
         write_json(Path(artifacts)/'input_rejections.json', rejected)
     if len(views) < 3:

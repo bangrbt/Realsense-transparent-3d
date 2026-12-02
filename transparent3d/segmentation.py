@@ -16,6 +16,14 @@ class Segmentation:
     provenance: dict
 
 
+def roi_bounds(roi, margin_fraction=.08):
+    if roi is None or roi.ndim != 2 or np.count_nonzero(roi)<20:
+        raise ValueError('Cần ROI chứa vật để giữ độ phân giải phân đoạn.')
+    yy,xx = np.nonzero(roi); h,w = roi.shape
+    margin = max(3,int(np.ceil(max(np.ptp(xx)+1,np.ptp(yy)+1)*margin_fraction)))
+    return max(0,int(xx.min())-margin),max(0,int(yy.min())-margin),min(w,int(xx.max())+1+margin),min(h,int(yy.max())+1+margin)
+
+
 def feature_tensor(bgr, size, background=None):
     image = cv2.resize(bgr, (size, size), interpolation=cv2.INTER_AREA)
     rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).astype(np.float32)/255.
@@ -118,10 +126,17 @@ class LearnedSegmenter:
 
     def segment(self, bgr, roi, background=None):
         import torch
+        if roi is None or roi.shape != bgr.shape[:2]: raise ValueError('ROI không khớp RGB.')
+        if background is not None and background.shape != bgr.shape: raise ValueError('Nền không khớp RGB.')
+        x0,y0,x1,y1 = roi_bounds(roi)
+        cropped = bgr[y0:y1,x0:x1]
+        reference = background[y0:y1,x0:x1] if background is not None else None
         with torch.inference_mode():
-            values = torch.tensor(feature_tensor(bgr, self.size, background)[None], device=self.device)
-            prediction = self.model(values).sigmoid()[0, 0].cpu().numpy()
-        probability = cv2.resize(prediction, (bgr.shape[1], bgr.shape[0]))
-        mask = np.uint8((probability >= .5) & (roi > 0))*255
-        return mask, {'method': 'own_GlassMaskNet', 'checkpoint': self.checkpoint,
-                      'pretrained_weights_used': False, 'background_supplied': background is not None}
+            values = torch.tensor(feature_tensor(cropped,self.size,reference)[None],device=self.device)
+            prediction = self.model(values).sigmoid()[0,0].cpu().numpy()
+        probability = np.zeros(bgr.shape[:2],np.float32)
+        probability[y0:y1,x0:x1] = cv2.resize(prediction,(x1-x0,y1-y0))
+        mask = np.uint8((probability>=.5)&(roi>0))*255
+        return mask, {'method':'own_GlassMaskNet','checkpoint':self.checkpoint,
+                      'pretrained_weights_used':False,'background_supplied':background is not None,
+                      'input_crop_xywh':[x0,y0,x1-x0,y1-y0]}

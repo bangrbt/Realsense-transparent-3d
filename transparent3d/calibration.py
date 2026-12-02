@@ -1,104 +1,100 @@
-"""Metric ArUco board, PnP/RANSAC and reprojection checks for robot vision."""
+"""Metric table frame and eye-in-hand calibration; no fiducial detector."""
 import cv2
 import numpy as np
+from scipy.spatial.transform import Rotation
+from transparent3d.geometry import validate_pose
 
 
-def align_empty_board(background, reference_pose, current_pose, K, distortion=None):
-    """Register the empty board by its plane homography; keep the room static.
+def unproject(pixels, depth_m, K, distortion=None):
+    rays = cv2.undistortPoints(np.asarray(pixels, np.float64).reshape(-1, 1, 2), K,
+                              np.asarray(distortion if distortion is not None else np.zeros(5))).reshape(-1, 2)
+    return np.column_stack((rays, np.ones(len(rays))))*np.asarray(depth_m)[:, None]
 
-    H = K [r1 r2 t]. Only the current A4 sheet footprint is replaced, because
-    the fixed camera's surrounding room does not rotate with the board.
+
+def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radius=90):
+    """Select the future object's centre on an EMPTY opaque table; robust plane in metres.
+
+    Table +z points towards the camera, +x follows projected image-right. This is a
+    depth-based metric initialisation, not an independently surveyed calibration.
     """
-    distortion = np.asarray(distortion if distortion is not None else [0.]*5, np.float64)
-    reference = np.asarray(reference_pose); current = np.asarray(current_pose)
-    before = K@reference[:3, [0, 1, 3]]
-    after = K@current[:3, [0, 1, 3]]
-    if abs(np.linalg.det(before)) < 1e-10:
-        raise ValueError('Bảng gần như nhìn cạnh, không đủ ổn định để đăng ký nền.')
-    h, w = background.shape[:2]
-    undistorted = cv2.undistort(background, K, distortion) if np.any(distortion) else background
-    warped = cv2.warpPerspective(undistorted, after@np.linalg.inv(before), (w, h),
-                                 flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-    corners = np.array([[-.105, -.1485, 0], [.105, -.1485, 0], [.105, .1485, 0], [-.105, .1485, 0]])
-    camera = corners@current[:3, :3].T+current[:3, 3]
-    if (camera[:, 2] <= .01).any(): raise ValueError('Bảng nằm sau camera.')
-    pixels = camera[:, :2]/camera[:, 2:]@K[:2, :2].T+K[:2, 2]
-    region = np.zeros((h, w), np.uint8); cv2.fillConvexPoly(region, np.rint(pixels).astype(np.int32), 255)
-    result = undistorted.copy(); result[region > 0] = warped[region > 0]
-    if np.any(distortion):
-        y, x = np.indices((h, w), np.float32)
-        grid = cv2.undistortPoints(np.stack((x, y), -1).reshape(-1, 1, 2), K, distortion, P=K).reshape(h, w, 2)
-        result = cv2.remap(result, grid[:, :, 0], grid[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    depth = np.asarray(depth)
+    if depth.ndim != 2 or not np.isfinite(depth_scale) or depth_scale <= 0:
+        raise ValueError('Depth phải là ảnh 2D với depth_scale dương, theo mét.')
+    h, w = depth.shape; x, y = map(int, center_pixel)
+    if not (0 <= x < w and 0 <= y < h): raise ValueError('Tâm nằm ngoài ảnh.')
+    yy, xx = np.mgrid[max(0,y-patch_radius):min(h,y+patch_radius), max(0,x-patch_radius):min(w,x+patch_radius)]
+    z = depth[yy, xx].astype(float)*depth_scale
+    good = np.isfinite(z) & (z > .15) & (z < 2.)
+    pixels = np.column_stack((xx[good], yy[good])); z = z[good]
+    if len(z) < 200: raise ValueError('Không đủ depth trên mặt bàn đục. Dọn vùng tâm trước khi đặt vật.')
+    rng = np.random.default_rng(17); keep = rng.choice(len(z), min(2500, len(z)), replace=False)
+    points = unproject(pixels[keep], z[keep], K, distortion)
+    best = np.zeros(len(points), bool)
+    for _ in range(120):
+        a, b, c = points[rng.choice(len(points), 3, replace=False)]
+        normal = np.cross(b-a, c-a); length = np.linalg.norm(normal)
+        if length < 1e-8: continue
+        normal /= length
+        inside = np.abs((points-a)@normal) < .003
+        if inside.sum() > best.sum(): best = inside
+    if best.mean() < .7: raise ValueError('Mặt bàn không đủ phẳng/đục hoặc có vật che; cần ≥70% điểm đồng phẳng.')
+    selected = points[best]; centroid = selected.mean(0)
+    _, singular, vectors = np.linalg.svd(selected-centroid, full_matrices=False)
+    if singular[1]/np.sqrt(len(selected)) < .015: raise ValueError('Vùng mặt bàn quá nhỏ/hẹp.')
+    normal = vectors[-1]
+    if normal@centroid > 0: normal = -normal
+    ray = unproject([[x, y]], [1.], K, distortion)[0]
+    if abs(normal@ray)/np.linalg.norm(ray) < .25: raise ValueError('Góc nhìn mặt bàn quá xiên.')
+    origin = ray*(normal@centroid)/(normal@ray)
+    nearby = z[(pixels[:,0]-x)**2+(pixels[:,1]-y)**2 < 15**2]
+    if len(nearby) < 20 or abs(np.median(nearby)-origin[2]) > .008:
+        raise ValueError('Điểm tâm không nằm trên mặt phẳng trống đã chọn.')
+    right = np.array([1.,0,0])-normal*normal[0]; right /= np.linalg.norm(right)
+    pose = np.eye(4); pose[:3,:3] = np.column_stack((right, np.cross(normal, right), normal)); pose[:3,3] = origin
+    validate_pose(pose)
+    residual = np.abs((selected-centroid)@normal)
+    return pose, {'method':'opaque_table_depth_RANSAC', 'inlier_fraction':float(best.mean()),
+                  'plane_rms_mm':float(np.sqrt(np.mean(residual**2))*1000),
+                  'origin_pixel':[x,y], 'depth_scale_m':float(depth_scale),
+                  'metric_accuracy_independently_verified':False}
+
+
+def robot_camera_pose(T_base_from_tcp, T_tcp_from_camera, T_base_from_world):
+    """T_camera_from_world = inv(T_base_from_tcp @ T_tcp_from_camera) @ T_base_from_world."""
+    return validate_pose(np.linalg.inv(validate_pose(T_base_from_tcp)@validate_pose(T_tcp_from_camera))
+                         @validate_pose(T_base_from_world))
+
+
+def ur_pose_to_matrix(values):
+    """UR actual_TCP_pose: [x,y,z,rx,ry,rz], metres and rotation VECTOR radians."""
+    values = np.asarray(values, float)
+    if values.shape != (6,) or not np.isfinite(values).all(): raise ValueError('UR pose cần 6 số hữu hạn (m, rad).')
+    result = np.eye(4); result[:3,:3] = Rotation.from_rotvec(values[3:]).as_matrix(); result[:3,3] = values[:3]
     return result
 
 
-class RingBoard:
-    def __init__(self, options):
-        self.options = options
-        self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        self.detector = cv2.aruco.ArucoDetector(self.dictionary, cv2.aruco.DetectorParameters())
-        self.corners = {}
-        columns, rows = options.get('columns', 5), options.get('rows', 7)
-        if columns*rows > 50:
-            raise ValueError('Bảng DICT_4X4_50 có tối đa 50 ID.')
-        side = float(options.get('marker_size_m', .028)); gap = float(options.get('gap_m', .008))
-        if side <= 0 or gap <= 0:
-            raise ValueError('Kích thước marker và khoảng cách phải dương, theo mét.')
-        for row in range(rows):
-            for column in range(columns):
-                if 1 <= column < columns-1 and 2 <= row < rows-2:
-                    continue
-                x = (column-(columns-1)/2)*(side+gap)
-                y = ((rows-1)/2-row)*(side+gap)
-                half = side/2
-                self.corners[row*columns+column] = np.array([[x-half, y+half, 0], [x+half, y+half, 0],
-                                                            [x+half, y-half, 0], [x-half, y-half, 0]], np.float32)
+def calibrate_hand_eye(samples):
+    """Stationary target, moving eye-in-hand camera. Target poses supplied by user.
 
-    def sheet(self, dpi=300):
-        ratio = dpi/.0254
-        h, w = round(.297*ratio), round(.210*ratio)
-        image = np.full((h, w), 255, np.uint8)
-        marker_size = round(self.options.get('marker_size_m', .028)*ratio)
-        for index, corners in self.corners.items():
-            x = round(w/2+corners[0, 0]*ratio); y = round(h/2-corners[0, 1]*ratio)
-            if x < 0 or y < 0 or x+marker_size > w or y+marker_size > h:
-                raise ValueError('Bảng vượt khổ A4, giảm kích thước hoặc số marker.')
-            image[y:y+marker_size, x:x+marker_size] = cv2.aruco.generateImageMarker(self.dictionary, index, marker_size)
-        y = h-100; x = round(w/2-.05*ratio)
-        cv2.line(image, (x, y), (round(x+.1*ratio), y), 0, 4)
-        cv2.putText(image, '100 mm - Print at 100% / Actual size', (x, y-20), cv2.FONT_HERSHEY_SIMPLEX, .8, 0, 2)
-        return image
-
-    def estimate(self, image, K, distortion=None):
-        distortion = np.asarray(distortion if distortion is not None else [0.]*5, np.float64)
-        corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
-        overlay = image.copy()
-        if ids is None:
-            return None, {'reason': 'Không thấy ArUco', 'markers': 0}, overlay
-        cv2.aruco.drawDetectedMarkers(overlay, corners, ids)
-        pairs = [(self.corners[int(i)], c.reshape(4, 2)) for i, c in zip(ids.ravel(), corners) if int(i) in self.corners]
-        if len(pairs) < self.options.get('min_markers', 4):
-            return None, {'reason': 'Chưa đủ marker', 'markers': len(pairs)}, overlay
-        world = np.concatenate([p[0] for p in pairs]); pixels = np.concatenate([p[1] for p in pairs])
-        success, rotation, translation, inliers = cv2.solvePnPRansac(world, pixels, K, distortion,
-                                                                   iterationsCount=150, reprojectionError=3.,
-                                                                   confidence=.999, flags=cv2.SOLVEPNP_ITERATIVE)
-        if not success or inliers is None or len(inliers) < 8:
-            return None, {'reason': 'PnP không ổn định', 'markers': len(pairs)}, overlay
-        selected = inliers.ravel()
-        supported_markers = int(np.count_nonzero(np.bincount(selected//4, minlength=len(pairs)) >= 3))
-        if supported_markers < self.options.get('min_markers', 4) or len(selected) < .6*len(world):
-            return None, {'reason': 'Nhiều marker không nhất quán; kiểm tra đúng bảng và kích thước in',
-                          'markers': len(pairs), 'inlier_markers': supported_markers}, overlay
-        success, rotation, translation = cv2.solvePnP(world[selected], pixels[selected], K, distortion,
-                                                     rotation, translation, True, cv2.SOLVEPNP_ITERATIVE)
-        uv, _ = cv2.projectPoints(world[selected], rotation, translation, K, distortion)
-        error = float(np.linalg.norm(uv.reshape(-1, 2)-pixels[selected], axis=1).mean())
-        report = {'markers': len(pairs), 'inlier_corners': len(inliers), 'reprojection_px': error}
-        if not success or error > self.options.get('max_reprojection_px', 2.5):
-            return None, dict(report, reason='Sai số chiếu lại lớn'), overlay
-        pose = np.eye(4); pose[:3, :3] = cv2.Rodrigues(rotation)[0]; pose[:3, 3] = translation.ravel()
-        if (world@pose[:3, :3].T+pose[:3, 3])[:, 2].min() <= .01:
-            return None, dict(report, reason='Bảng nằm sau camera'), overlay
-        cv2.drawFrameAxes(overlay, K, distortion, rotation, translation, .05)
-        return pose, report, overlay
+    Detecting a particular target is deliberately not required. Samples may come
+    from ordinary checkerboard PnP or another measured calibration target.
+    """
+    if len(samples) < 8: raise ValueError('Tay–mắt cần ≥8 pose, quay quanh ít nhất hai trục.')
+    tcp = [validate_pose(s['T_base_from_tcp']) for s in samples]
+    target = [validate_pose(s['T_camera_from_target']) for s in samples]
+    excitation = np.array([Rotation.from_matrix(tcp[0][:3,:3].T@p[:3,:3]).as_rotvec() for p in tcp[1:]])
+    if np.linalg.svd(excitation, compute_uv=False)[1] < np.radians(15):
+        raise ValueError('Thiếu kích thích quay độc lập; cần đổi hướng quanh ≥2 trục, không chỉ tịnh tiến.')
+    R, t = cv2.calibrateHandEye([p[:3,:3] for p in tcp], [p[:3,3] for p in tcp],
+                               [p[:3,:3] for p in target], [p[:3,3] for p in target], method=cv2.CALIB_HAND_EYE_PARK)
+    result = np.eye(4); result[:3,:3] = R; result[:3,3] = t.ravel(); validate_pose(result)
+    stationary = np.array([a@result@b for a,b in zip(tcp,target)])
+    mean_R = Rotation.from_matrix(stationary[:,:3,:3]).mean()
+    translations = stationary[:,:3,3]
+    trans_rms = float(np.sqrt(np.mean(np.sum((translations-translations.mean(0))**2,axis=1)))*1000)
+    angles = (mean_R.inv()*Rotation.from_matrix(stationary[:,:3,:3])).magnitude()
+    rot_rms = float(np.degrees(np.sqrt(np.mean(angles**2))))
+    if trans_rms > 5 or rot_rms > 2: raise ValueError(f'Tay–mắt không nhất quán: {trans_rms:.2f} mm, {rot_rms:.2f}°.')
+    return {'T_tcp_from_camera':result.tolist(), 'samples':len(samples),
+            'stationary_target_rms_mm':trans_rms, 'stationary_target_rms_deg':rot_rms,
+            'method':'Park_eye_in_hand', 'independent_accuracy_verified':False}

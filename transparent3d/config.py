@@ -15,9 +15,9 @@ def load_config(path=None):
 
 @dataclass
 class FitConfig:
-    grid_resolution: int = 24
-    image_size: int = 96
-    iterations: int = 1500
+    grid_resolution: int = 32
+    image_size: int = 128
+    iterations: int = 2500
     learning_rate: float = .001
     batch_views: int = 2
     alpha_start: float = 3.
@@ -26,6 +26,8 @@ class FitConfig:
     eikonal_weight: float = .02
     contour_weight: float = 0.
     seed: int = 17
+    holdout_stride: int = 5
+    crop_to_volume: bool = True
 
     def validate(self):
         if not 6 <= self.grid_resolution <= 64 or not 1 <= self.iterations <= 20000:
@@ -36,6 +38,8 @@ class FitConfig:
             raise ValueError('Learning rate hoặc thời gian envelope không hợp lệ.')
         if not self.alpha_start >= self.alpha_end > 0 or min(self.eikonal_weight, self.contour_weight) < 0:
             raise ValueError('Envelope và trọng số loss không hợp lệ.')
+        if self.holdout_stride != 0 and self.holdout_stride < 3:
+            raise ValueError("holdout_stride cần 0 (tắt) hoặc ≥3.")
         return self
 
     @classmethod

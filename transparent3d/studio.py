@@ -15,15 +15,19 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 
 from transparent3d.config import ROOT, FitConfig
 from transparent3d.camera import RealSenseCamera
-from transparent3d.calibration import RingBoard, align_empty_board
+from transparent3d.calibration import table_frame
+from transparent3d.tracking import BackgroundTracker, pose_distance, read_robot_packet
+import time
 from transparent3d.geometry import workspace_roi
-from transparent3d.scene import read_json, write_json, intrinsics_matrix, load_scene
+from transparent3d.quality import capture_quality
+from transparent3d.scene import read_json, write_json, intrinsics_matrix, load_scene, write_image
 from transparent3d.segmentation import classical_segment, LearnedSegmenter
 
 
 class ImageCanvas(QWidget):
     roiSelected = Signal(tuple)
     edited = Signal()
+    pointSelected = Signal(tuple)
 
     def __init__(self):
         super().__init__()
@@ -73,6 +77,8 @@ class ImageCanvas(QWidget):
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton: return
         point = self.point(event)
+        if self.mode == "origin" and point is not None:
+            self.pointSelected.emit(point); return
         self.anchor = point; self.cursor = point; self.brush(point)
 
     def mouseMoveEvent(self, event):
@@ -150,18 +156,24 @@ class Studio(QMainWindow):
         self.session_directory = None
         self.background_pose = None
         self.box = None; self.label_name = None; self.label_edited = False
-        self.board = RingBoard(config['board'])
+        self.tracker = None; self.pose_report = {}; self.origin_evidence = None
         stamp = datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')).strftime('%Y%m%d_%H%M%S')
         self.setWindowTitle('Transparent 3D · Mô hình tự xây · Xử lý ảnh và Thị giác robot'); self.resize(1280, 820)
         main = QWidget(); self.setCentralWidget(main); layout = QHBoxLayout(main)
         side = QWidget(); controls = QVBoxLayout(side)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(side)
         scroll.setMinimumWidth(300); scroll.setMaximumWidth(330); layout.addWidget(scroll)
-        self.path = QLineEdit(str(ROOT/'data/scans'/f'scratch_{stamp}'))
+        self.path = QLineEdit(str(ROOT/'data/scans'/f'scene_{stamp}'))
         controls.addWidget(QLabel('Phiên quét')); controls.addWidget(self.path)
         self.device = QComboBox(); self.device.addItems(['cuda', 'cpu']); self.device.setCurrentText(config['device']); controls.addWidget(self.device)
         self.button(controls, 'Kết nối / ngắt D455', self.connect_camera)
-        self.button(controls, 'Xuất bảng ArUco A4', self.export_board)
+        self.pose_mode = QComboBox(); self.pose_mode.addItems(['D455 cầm tay · nền đục', 'UR3 · tay–mắt'])
+        self.pose_mode.currentIndexChanged.connect(self.change_pose_mode); controls.addWidget(self.pose_mode)
+        self.origin_button = self.button(controls, 'Chọn tâm trên bàn TRỐNG', self.request_origin)
+        self.robot_calibration = QLineEdit(); self.robot_calibration.setPlaceholderText('Đường dẫn hiệu chuẩn UR3 JSON')
+        self.robot_packet = QLineEdit(); self.robot_packet.setPlaceholderText('Đường dẫn robot_pose.json đang cập nhật')
+        controls.addWidget(self.robot_calibration); controls.addWidget(self.robot_packet)
+        self.robot_calibration.setVisible(False); self.robot_packet.setVisible(False)
         self.button(controls, 'Chụp nền trống', self.capture_background)
         self.button(controls, 'Khoanh ROI ảnh', lambda: setattr(self.live, 'mode', 'roi'))
         self.button(controls, 'Chụp view có pose (Space)', self.capture)
@@ -180,11 +192,12 @@ class Studio(QMainWindow):
         self.run_button = self.button(controls, 'Tái tạo từ các view đã chụp', self.run_reconstruction)
         self.button(controls, 'Dừng tối ưu', self.cancel)
         self.progress = QProgressBar(); controls.addWidget(self.progress)
-        self.info = QLabel('Cố định cam, quay vật cùng bảng. Không dùng mạng hoặc trọng số tải sẵn.')
+        self.info = QLabel('Giữ vật và nền cố định; di chuyển D455 quanh vật. Chọn tâm bàn trống trước, rồi đặt vật. Pose cầm tay là ước lượng.')
         self.info.setWordWrap(True); controls.addWidget(self.info); controls.addStretch()
         self.tabs = QTabWidget(); layout.addWidget(self.tabs, 1)
-        self.live = ImageCanvas(); self.tabs.addTab(self.live, '1 · RGB và pose ArUco')
+        self.live = ImageCanvas(); self.tabs.addTab(self.live, '1 · Vật cố định · Camera đa góc')
         self.live.roiSelected.connect(self.select_roi)
+        self.live.pointSelected.connect(self.initialise_origin)
         tab = QWidget(); row = QHBoxLayout(tab); self.frames = QListWidget(); self.frames.setMaximumWidth(140)
         self.frames.currentTextChanged.connect(self.select_view); row.addWidget(self.frames)
         right = QVBoxLayout(); row.addLayout(right, 1); self.annotation = ImageCanvas(); right.addWidget(self.annotation, 1)
@@ -207,41 +220,97 @@ class Studio(QMainWindow):
 
     def connect_camera(self):
         if self.camera is not None:
-            self.timer.stop(); self.camera.stop(); self.camera = None; return
+            self.timer.stop(); self.camera.stop(); self.camera = None; self.pose = None; self.frame = None; return
         try:
-            self.frame = None; self.pose = None
+            if self.records and self.pose_mode.currentIndex() == 0:
+                raise ValueError("Phiên cầm tay đã dừng: tạo phiên mới để khởi tạo tracking, không ghép hai world frame.")
+            self.frame = None; self.pose = None; self.tracker = None
             self.camera = RealSenseCamera(self.config['camera']); self.intrinsics = self.camera.start()
-            self.timer.start(40); self.message('Đã kết nối. Cần thấy ≥4 marker để lưu pose chính xác.')
+            self.timer.start(100); self.message('Đã kết nối. Dọn bàn trống và chọn tâm đặt vật; sau đó giữ vật cố định, di chuyển camera.')
         except Exception as exc:
             self.camera = None; self.message(str(exc))
 
+    def change_pose_mode(self):
+        if self.records:
+            self.pose_mode.blockSignals(True)
+            self.pose_mode.setCurrentIndex(0 if self.records[0]['pose_source'] == 'rgbd_background_estimated' else 1)
+            self.pose_mode.blockSignals(False)
+            self.message('Tạo phiên mới để đổi nguồn pose; không trộn hệ tọa độ.'); return
+        robot = self.pose_mode.currentIndex() == 1
+        self.robot_calibration.setVisible(robot); self.robot_packet.setVisible(robot); self.origin_button.setEnabled(not robot)
+        self.tracker = None; self.pose = None; self.background = None; self.background_pose = None; self.origin_evidence = None
+        self.radius.setEnabled(True); self.height.setEnabled(True)
+
+    def request_origin(self):
+        if self.records:
+            self.message('Tạo phiên mới trước khi đặt lại tâm/world frame.'); return
+        if self.pose_mode.currentIndex() != 0:
+            self.message('UR3 lấy world frame từ T_base_from_world trong tệp hiệu chuẩn.'); return
+        self.live.mode = 'origin'
+        self.message('Dọn vật khỏi vùng quét; bấm tâm đặt vật trên mặt bàn đục phẳng, thấy được nền có họa tiết xung quanh.')
+
+    def initialise_origin(self, pixel):
+        if self.frame is None or self.intrinsics is None or self.records or self.pose_mode.currentIndex() != 0: return
+        try:
+            K = intrinsics_matrix(self.intrinsics); distortion = self.intrinsics.get('coeffs',[0.]*5)
+            pose, report = table_frame(self.frame['depth'],K,self.intrinsics['depth_scale'],pixel,distortion)
+            tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
+            tracker.initialise(self.frame['color'],self.frame['depth'],pose)
+            self.tracker = tracker; self.pose = pose; self.pose_report = report
+            self.origin_evidence = {'color':self.frame['color'].copy(), 'depth':self.frame['depth'].copy(),
+                                    'T_cam_from_world':pose.tolist(), 'report':report}
+            self.live.mode = 'view'; self.radius.setEnabled(False); self.height.setEnabled(False)
+            self.message('Đã tạo world frame từ bàn trống. Đặt vật ở tâm; giữ nguyên vật và nền, di chuyển D455 chậm quanh vật.')
+        except (ValueError,cv2.error) as exc: self.message(str(exc))
+
     def update_frame(self):
         try:
-            self.frame = self.camera.read(); K = intrinsics_matrix(self.intrinsics)
-            self.pose, report, overlay = self.board.estimate(self.frame['color'], K, self.intrinsics.get('coeffs'))
-            self.pose_report = report
+            self.frame = self.camera.read(); self.frame['host_timestamp_unix'] = time.time()
+            self.pose = None; self.pose_report = {}
+            overlay = self.frame['color'].copy()
+            if self.pose_mode.currentIndex() == 0:
+                if self.tracker is not None:
+                    self.pose, self.pose_report = self.tracker.track(self.frame['color'], self.frame['depth'])
+            elif self.robot_calibration.text() and self.robot_packet.text():
+                self.pose, self.pose_report = read_robot_packet(read_json(self.robot_packet.text()),
+                    read_json(self.robot_calibration.text()),self.frame['host_timestamp_unix'])
+            if self.pose is not None:
+                r = cv2.Rodrigues(self.pose[:3,:3])[0]
+                cv2.drawFrameAxes(overlay,intrinsics_matrix(self.intrinsics),np.array(self.intrinsics.get('coeffs',[0.]*5)),r,self.pose[:3,3],.04)
+                roi = workspace_roi(overlay.shape[:2],self.pose,intrinsics_matrix(self.intrinsics),self.radius.value()/100,self.height.value()/100)
+                contours,_ = cv2.findContours(roi,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(overlay,contours,-1,(0,220,255),1)
             self.live.set_image(overlay)
-            self.statusBar().showMessage(f"ArUco {report.get('markers', 0)} marker · lỗi chiếu {report.get('reprojection_px', 0):.2f} px · {len(self.records)} view")
-        except Exception as exc: self.message(str(exc))
-
-    def export_board(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Lưu bảng A4; in đúng 100%', str(ROOT/'outputs/aruco_a4.png'), 'PNG (*.png)')
-        if path:
-            Path(path).parent.mkdir(parents=True, exist_ok=True); cv2.imwrite(path, self.board.sheet())
+            self.statusBar().showMessage(f"{len(self.records)} view · pose {'hợp lệ' if self.pose is not None else 'chưa có'} · nền: {self.pose_report.get('inliers',0)} inlier · lỗi {self.pose_report.get('reprojection_rms_px',0):.2f} px")
+        except Exception as exc:
+            self.pose = None; self.pose_report = {}
+            if self.frame is not None: self.live.set_image(self.frame['color'])
+            self.statusBar().showMessage('Không lưu view khi mất pose')
+            self.message(str(exc))
 
     def select_roi(self, box):
         self.box = box; self.live.mode = 'view'; self.message(f'Đã khoanh vùng RGB {box}; raw depth không dùng làm hình học vật.')
 
     def capture_background(self):
-        if self.frame is None: self.message('Kết nối camera và đưa vật ra khỏi vùng quét trước.'); return
-        self.background = self.frame['color'].copy()
-        self.background_pose = self.pose.copy() if self.pose is not None else None
-        self.message('Đã lấy nền trống với pose bảng; sẽ đăng ký nền khi bảng quay.' if self.background_pose is not None
-                     else 'Đã lấy nền nhưng chưa có pose bảng. Nên chụp lại khi thấy đủ marker.')
+        if self.frame is None or self.pose is None:
+            self.message('Cần RGB và pose hợp lệ để chụp nền trống cùng góc.'); return
+        self.background = self.frame['color'].copy(); self.background_pose = self.pose.copy()
+        self.message('Đã lấy nền cho góc hiện tại. Đặt lại vật đúng vị trí và giữ camera; nền không dùng lại cho góc khác.')
 
     def capture(self):
+        try: self.capture_checked()
+        except (OSError, ValueError, cv2.error) as exc: self.message(str(exc))
+
+    def capture_checked(self):
         if self.frame is None or self.pose is None:
-            self.message('Chưa có RGB và pose ArUco hợp lệ. Không lưu view để tránh dựng sai.'); return
+            self.message('Chưa có RGB và pose nền/robot hợp lệ. Khởi tạo tâm hoặc quay lại góc còn theo dõi được.'); return
+        if time.time()-self.frame.get('host_timestamp_unix',0) > 1:
+            self.message('Ảnh/pose đã cũ. Kết nối và cập nhật camera trước khi lưu.'); return
+        if self.pose_mode.currentIndex() == 0 and self.tracker is not None:
+            if not np.allclose([self.tracker.radius,self.tracker.height],[self.radius.value()/100,self.height.value()/100]):
+                self.message('Kích thước vùng quét đã đổi. Tạo phiên mới và chọn tâm lại để không lấy nhầm depth vật làm nền.'); return
+        if self.pose_report.get('loop_consistency_ok') is False:
+            self.message('Khép vòng không nhất quán: nền đã đổi hoặc tracking trôi. Tạo phiên mới, quét chậm và quay lại view đầu thường xuyên.'); return
         directory = Path(self.path.text())
         if self.records and self.session_directory is not None and directory.resolve() != self.session_directory:
             self.message('Chọn Phiên mới trước khi đổi thư mục, không ghép nhầm ảnh/pose.'); return
@@ -252,42 +321,56 @@ class Studio(QMainWindow):
             if any(not np.isclose(previous_intrinsics[key], self.intrinsics[key])
                    for key in ('width', 'height', 'fx', 'fy', 'cx', 'cy')):
                 self.message('Camera hoặc nội tại đã đổi. Hãy tạo phiên mới, không ghép lẫn hiệu chuẩn.'); return
+        if self.records and self.pose_mode.currentIndex() == 1:
+            if self.records[0].get('pose_quality',{}).get('calibration') != self.pose_report.get('calibration'):
+                self.message('Hiệu chuẩn robot đã đổi. Tạo phiên mới để giữ một world frame.'); return
         if self.records:
             previous = self.records[-1]
             if previous.get('frame_number') == self.frame['frame_number']: return
             last = np.asarray(previous['T_cam_from_world']); a = -last[:3, :3].T@last[:3, 3]
             b = -self.pose[:3, :3].T@self.pose[:3, 3]
             if a@b/(np.linalg.norm(a)*np.linalg.norm(b)) > np.cos(np.radians(5)):
-                self.message('Góc quá gần view trước. Quay vật cùng bảng thêm khoảng 10–15°.'); return
+                self.message('Góc quá gần view trước. Giữ vật cố định, di chuyển camera thêm khoảng 10–15°.'); return
         name = f'{len(self.records):04d}'
         for folder in ('color', 'depth_raw', 'roi', 'labels'): (directory/folder).mkdir(parents=True, exist_ok=True)
         try:
             roi = workspace_roi(self.frame['color'].shape[:2], self.pose, intrinsics_matrix(self.intrinsics), self.radius.value()/100, self.height.value()/100)
-            reference = self.background
-            if reference is not None and self.background_pose is not None:
-                reference = align_empty_board(reference, self.background_pose, self.pose,
-                                               intrinsics_matrix(self.intrinsics), self.intrinsics.get('coeffs'))
+            reference = None
+            if self.background is not None and self.background_pose is not None:
+                distance, angle = pose_distance(self.background_pose,self.pose)
+                if distance <= .002 and angle <= 1.: reference = self.background
         except ValueError as exc:
             self.message(str(exc)); return
         if self.box:
             x, y, w, h = self.box; selected = np.zeros_like(roi); selected[y:y+h, x:x+w] = 255; roi &= selected
-        cv2.imwrite(str(directory/'color'/f'{name}.png'), self.frame['color'])
-        cv2.imwrite(str(directory/'depth_raw'/f'{name}.png'), self.frame['depth'])
-        cv2.imwrite(str(directory/'roi'/f'{name}.png'), roi)
-        if self.background is not None:
-            cv2.imwrite(str(directory/'background.png'), self.background)
-            if self.background_pose is not None:
-                write_json(directory/'background_pose.json', self.background_pose.tolist())
+        write_image(str(directory/'color'/f'{name}.png'), self.frame['color'])
+        write_image(str(directory/'depth_raw'/f'{name}.png'), self.frame['depth'])
+        write_image(str(directory/'roi'/f'{name}.png'), roi)
+        if reference is not None:
             (directory/'background').mkdir(exist_ok=True)
-            cv2.imwrite(str(directory/'background'/f'{name}.png'), reference)
-        self.records.append({'stem': name, 'pose_valid': True, 'pose_source': 'aruco',
-                             'pose_frame_id': str(directory.resolve()),
-                             'T_cam_from_world': self.pose.tolist(), 'frame_number': self.frame['frame_number'],
-                             'reprojection_px': self.pose_report.get('reprojection_px')})
-        write_json(directory/'frames.json', self.records); write_json(directory/'intrinsics.json', self.intrinsics)
+            write_image(str(directory/'background'/f'{name}.png'), reference)
+        source = 'rgbd_background_estimated' if self.pose_mode.currentIndex() == 0 else 'robot_hand_eye'
+        pending_records = self.records + [{'stem':name, 'pose_valid':True, 'pose_source':source,
+                             'pose_frame_id':str(directory.resolve()), 'T_cam_from_world':self.pose.tolist(),
+                             'frame_number':self.frame['frame_number'],
+                             'host_timestamp_unix':self.frame['host_timestamp_unix'],
+                             'pose_quality':copy.deepcopy(self.pose_report),
+                             'background_same_view':reference is not None}]
+        if self.origin_evidence is not None:
+            evidence = directory/'initialization'; evidence.mkdir(exist_ok=True)
+            write_image(str(evidence/'empty_table_color.png'),self.origin_evidence['color'])
+            write_image(str(evidence/'empty_table_depth.png'),self.origin_evidence['depth'])
+            write_json(evidence/'frame.json',{k:v for k,v in self.origin_evidence.items() if k not in ('color','depth')})
+        write_json(directory/'intrinsics.json', self.intrinsics)
         write_json(directory/'workspace.json', {'radius_m': self.radius.value()/100, 'height_m': self.height.value()/100})
+        quality = capture_quality([r['T_cam_from_world'] for r in pending_records],self.height.value()/100)
+        write_json(directory/'capture_quality.json',quality)
+        write_json(directory/'frames.json',pending_records)
+        self.records = pending_records
         self.session_directory = directory.resolve(); self.path.setReadOnly(True)
-        self.frames.addItem(name); self.message(f'Đã lưu view {name}. RGB và pose là dữ liệu chính; depth chỉ đối chứng.')
+        self.radius.setEnabled(False); self.height.setEnabled(False)
+        self.frames.addItem(name)
+        self.message(f"Đã lưu {len(self.records)} view. Khoảng trống góc lớn nhất {quality['max_azimuth_gap_deg']:.0f}°. Thu khoảng 50 ảnh, nhiều độ cao; giữ vật cố định.")
 
     def new_session(self):
         if self.worker is not None and self.worker.isRunning():
@@ -295,9 +378,10 @@ class Studio(QMainWindow):
         self.timer.stop()
         if self.camera: self.camera.stop(); self.camera = None
         self.records = []; self.frame = None; self.pose = None; self.intrinsics = None
-        self.background = None; self.background_pose = None; self.box = None; self.label_name = None; self.session_directory = None
+        self.background = None; self.background_pose = None; self.tracker = None; self.origin_evidence = None; self.box = None; self.label_name = None; self.session_directory = None
         stamp = datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')).strftime('%Y%m%d_%H%M%S_%f')
-        self.path.setReadOnly(False); self.path.setText(str(ROOT/'data/scans'/f'scratch_{stamp}'))
+        self.path.setReadOnly(False); self.path.setText(str(ROOT/'data/scans'/f'scene_{stamp}'))
+        self.radius.setEnabled(True); self.height.setEnabled(True)
         self.frames.clear(); self.annotation.image = None; self.annotation.mask = None; self.annotation.update()
         self.live.image = None; self.live.mask = None; self.live.update()
         self.mesh_view.vertices = None; self.mesh_view.update(); self.progress.setValue(0)
@@ -313,6 +397,14 @@ class Studio(QMainWindow):
             if self.camera: self.timer.stop(); self.camera.stop(); self.camera = None
             self.frame = None; self.path.setText(path); self.records = records; self.intrinsics = intrinsics
             self.session_directory = Path(path).resolve(); self.path.setReadOnly(True)
+            self.pose_mode.blockSignals(True)
+            self.pose_mode.setCurrentIndex(0 if any(r.get('pose_source') == 'rgbd_background_estimated' for r in records) else 1)
+            self.pose_mode.blockSignals(False)
+            robot = self.pose_mode.currentIndex() == 1
+            self.robot_calibration.setVisible(robot); self.robot_packet.setVisible(robot); self.origin_button.setEnabled(not robot)
+            self.radius.setEnabled(False); self.height.setEnabled(False)
+            self.pose = None; self.tracker = None
+            self.background = None; self.background_pose = None; self.origin_evidence = None; self.box = None
             self.frames.clear(); self.frames.addItems([r['stem'] for r in records])
             if (Path(path)/'workspace.json').exists():
                 volume = read_json(Path(path)/'workspace.json'); self.radius.setValue(volume['radius_m']*100); self.height.setValue(volume['height_m']*100)
@@ -338,7 +430,7 @@ class Studio(QMainWindow):
             roi_path = directory/'roi'/f'{self.label_name}.png'
             roi = cv2.imread(str(roi_path), 0) if roi_path.exists() else workspace_roi(image.shape[:2], np.asarray(record['T_cam_from_world']), intrinsics_matrix(self.intrinsics), self.radius.value()/100, self.height.value()/100)
             bg_path = directory/'background'/f'{self.label_name}.png'
-            if not bg_path.is_file(): bg_path = directory/'background.png'
+            if not bg_path.is_file() and record.get('pose_source') == 'synthetic_ground_truth': bg_path = directory/'background.png'
             background = cv2.imread(str(bg_path)) if bg_path.exists() else None
             if self.checkpoint.text():
                 result, _ = LearnedSegmenter(self.checkpoint.text(), self.device.currentText()).segment(image, roi, background)
@@ -352,7 +444,7 @@ class Studio(QMainWindow):
         if not self.label_name or self.annotation.mask is None or not self.annotation.mask.any():
             self.message('Chưa có mask để lưu.'); return
         directory = Path(self.path.text()); (directory/'labels').mkdir(exist_ok=True)
-        cv2.imwrite(str(directory/'labels'/f'{self.label_name}.png'), self.annotation.mask)
+        write_image(str(directory/'labels'/f'{self.label_name}.png'), self.annotation.mask)
         labels = read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
         labels[self.label_name] = {'source': 'manual', 'path': f'labels/{self.label_name}.png',
                                   'human_reviewed': True, 'brush_edited': self.label_edited,
@@ -368,6 +460,7 @@ class Studio(QMainWindow):
         if len(self.records) < 3:
             self.message('Cần ít nhất 3 view có pose khác nhau. Quét đủ vòng cho kết quả đáng tin cậy hơn.'); return
         config = copy.deepcopy(self.config); config['reconstruction']['iterations'] = self.steps.value()
+        config['allow_estimated_poses'] = self.pose_mode.currentIndex() == 0
         config['workspace'].update(radius_m=self.radius.value()/100, height_m=self.height.value()/100)
         output = Path(self.path.text())/'reconstruction'
         self.worker = ReconstructionThread(Path(self.path.text()), config, self.device.currentText(), output, self.checkpoint.text() or None)

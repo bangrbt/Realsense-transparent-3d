@@ -22,6 +22,14 @@ def split_mesh(mesh):
     return components
 
 
+def component_diagnostics(components):
+    areas = [part.get_surface_area() for part in components]
+    largest = max(areas,default=0.)
+    return [{'component':i+1, 'triangles':len(part.triangles), 'surface_area_mm2':areas[i]*1e6,
+             'extent_mm':(np.ptp(np.asarray(part.vertices),axis=0)*1000).tolist(),
+             'small_relative_area':bool(areas[i]<.01*largest)} for i,part in enumerate(components)]
+
+
 def surface_metrics(prediction, reference, samples=15000, seed=17):
     if not prediction.has_triangles() or not reference.has_triangles():
         raise ValueError('Cần hai mesh có tam giác, cùng hệ tọa độ và đơn vị mét.')

@@ -1,136 +1,221 @@
-# Transparent 3D — mô hình do nhóm tự xây
+# Transparent3D — Xử lý ảnh và Thị giác robot
 
-Dự án cho môn **Xử lý ảnh và Thị giác robot**, tái tạo hình học ngoài của vật trong suốt với RealSense D455/D435i. Phần mềm được viết lại trong `transparent3d/`. Không dùng mạng hoặc trọng số có sẵn. Không có tải checkpoint tự động.
+Tái tạo vật trong suốt từ **RGB đa góc và tư thế camera**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3.
 
-**RGB + ArUco/PnP → phân đoạn tự viết / nhãn tay / mạng tự huấn luyện → ObjectSDF → Marching Tetrahedra → renderer PyTorch tự viết → tối ưu đa góc → mesh và đám mây điểm.** Raw depth được lưu để phân tích hiện tượng xuyên kính, không dùng làm bề mặt chuẩn.
+```mermaid
+flowchart LR
+  A[D455: RGB và depth nền đục] --> B[ORB nền → matching → PnP/RANSAC]
+  U[UR3: TCP pose + hiệu chuẩn tay–mắt] --> P[T_camera_from_world]
+  B --> P
+  A --> C[Canny / Sobel / GrabCut / nhãn tay / GlassMaskNet tự huấn luyện]
+  C --> M[Silhouette từng góc]
+  P --> S[ObjectSDF + biến dạng lưới tứ diện]
+  M --> S
+  S --> R[Renderer silhouette PyTorch tự viết]
+  R --> L[Envelope MSE + Eikonal]
+  L --> S
+  S --> O[Mesh, điểm bề mặt, thành phần liên thông]
+  O --> E[Chiếu kiểm tra ở góc giữ lại + đo với mẫu chuẩn]
+```
 
-## Những gì nhóm tự triển khai
+Depth trên kính **không** cung cấp bề mặt vật. Trong chế độ cầm tay, depth chỉ đặt hệ tọa độ trên bàn trống và tạo landmark trên nền đục ngoài thể tích quét. Mesh được học từ silhouette; đám mây điểm đầu ra được lấy mẫu trên mesh đó.
 
-| Thành phần | Cách thực hiện |
-|---|---|
-| Phân đoạn cổ điển | Trừ nền LAB có bù lệch phơi sáng, Canny, Sobel, ngưỡng, hình thái học, contour/hole và GrabCut ước lượng GMM từ chính ảnh đang xử lý |
-| `GlassMaskNet` | Mạng encoder/decoder nhỏ tự viết với 5 kênh RGB+Canny+khác nền, Conv/ReLU/pooling/upsampling; mọi trọng số bắt đầu ngẫu nhiên |
-| `ObjectSDF` | MLP 3 lớp tuyến tính, Fourier coordinates, dự đoán SDF và dịch chuyển lưới; học riêng cho từng cảnh từ mask đa góc |
-| Marching Tetrahedra | Tự tạo lưới, bảng trường hợp từ dấu SDF, nội suy zero-crossing và định hướng mặt |
-| Renderer | Tự raster hóa hợp tam giác, xác định contour và tính gradient qua khoảng cách đến cạnh, bằng tensor PyTorch trên CPU/CUDA |
-| Thị giác robot | Bảng ArUco theo mét, PnP/RANSAC, lỗi chiếu lại, hệ tọa độ, chiếu phối cảnh và đánh giá hình học |
+## Quan hệ với bài báo
 
-OpenCV, PyTorch, RealSense SDK và Open3D là **thư viện nền tảng**. Dự án không phụ thuộc thư viện model zoo hay renderer ngoài. Các mạng, trọng số tải sẵn và toàn bộ mã cũ đã chuyển vào `archive/before_scratch_20261202/` để khôi phục khi cần; bản đang chạy không import thư mục đó. `data/` và `outputs/` cũ được giữ. Thư mục lưu trữ, dữ liệu và checkpoint không đưa lên Git.
+Q. Qiao và cộng sự, **TORM: Transparent Objects Reconstruction and Manipulation With Multi-View Segmentation**, IEEE RA-L 11(1), 242–249; [DOI](https://doi.org/10.1109/LRA.2025.3632680). Tham chiếu: bản PDF người dùng cung cấp, mục III và IV-A.
+
+| Thành phần | TORM | Triển khai của dự án |
+|---|---|---|
+| Cách đặt vật/camera | Vật cố định; D455 trên tay máy, camera chụp nhiều góc | Giữ bố trí này; hiện cầm tay, tương lai gắn UR3 |
+| Pose thực nghiệm | Động học tay máy sau hand–eye | ORB + depth **nền đục** + PnP khi chưa có robot; nguồn robot tay–mắt riêng |
+| Phân đoạn | Grounding DINO → SAM | XLA cổ điển, người dùng kiểm tra nhãn, GlassMaskNet tự huấn luyện |
+| Hình học | MLP ba lớp dự đoán SDF và biến dạng tứ diện | ObjectSDF ba lớp, Marching Tetrahedra và trọng số học từ đầu cho từng cảnh |
+| Loss | Envelope theo thời gian + Eikonal, Eq. 2–5 | MSE `mean((M_render-alpha*M_target)^2)`, alpha giảm tuyến tính, Eikonal tại mặt zero; mặc định lấy mẫu vùng chứa lưới và nhân trọng số diện tích, có `--full-frame` đối chiếu |
+| Renderer | Dựng silhouette khả vi | Mã PyTorch của dự án: raster union và gradient xấp xỉ khoảng cách biên |
+| Đánh giá bổ sung | Các thí nghiệm của tác giả | Góc giữ lại không vào tối ưu SDF; mặt chuẩn CAD theo mm; phân tích chất lượng pose/phủ góc |
+
+Bài báo thu **50 ảnh thật 1280×720/cảnh**. Bán cầu bán kính **0,5 m**, 100 góc thuộc bộ dữ liệu **tổng hợp** của tác giả. Khi chụp thật, chọn khoảng cách mà D455 đọc được nền đục ổn định và vật đủ lớn trong ảnh. Thu nhiều độ cao thay vì chỉ một vòng ngang.
+
+Đây là mã dự án tự triển khai theo ý tưởng được trích dẫn; các kiến trúc chi tiết, tham số, renderer và phân đoạn có khác biệt như bảng trên. Phạm vi hiện tại là tái tạo và hệ tọa độ thị giác robot. Phần GraspNet và thực nghiệm gắp của TORM không được triển khai ở đây.
 
 ## Cài và chạy
 
-Ubuntu 22.04/Python 3.10 là môi trường đã kiểm tra. CUDA dùng các phép toán có sẵn của PyTorch; không cần biên dịch renderer hay cài CUDA Toolkit cho dự án.
-
 ```bash
-python3 project.py setup
-python3 project.py doctor --device cuda --camera
-python3 project.py studio
+git clone --branch work/bangrbt https://github.com/bangrbt/Realsense-transparent-3d.git
+cd Realsense-transparent-3d
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python project.py doctor --device cuda --camera
+.venv/bin/python project.py studio --device cuda
 ```
 
-Nếu driver CUDA lỗi, có thể thử `sudo bash scripts/repair_cuda_uvm.sh` khi module UVM không có tác vụ sử dụng. Bộ kiểm tra phải xác nhận gradient renderer hoạt động. Chọn `--device cpu` tường minh khi muốn kiểm tra CPU. Không tự chuyển sang CPU khi đã yêu cầu CUDA.
+Lệnh clone trên lấy nhánh tích hợp của chủ dự án trong thời gian chờ review/merge về `main`. Thành viên chuyển sang nhánh riêng trước khi sửa mã.
 
-Các thư viện hệ thống cần cho GUI có thể cài bằng `sudo apt-get install python3-venv libgl1 libegl1 libxcb-cursor0 libxkbcommon-x11-0`. `project.py` tự dùng `.venv` của dự án khi có.
+Cần PyTorch có CUDA tương thích driver để chạy `--device cuda`. `doctor` kiểm tra phép tính GPU và backprop renderer; chương trình báo lỗi nếu CUDA không hoạt động. Khi cần kiểm tra CPU, chọn `--device cpu` tường minh. Cài đặt không tải checkpoint. OpenCV, PyTorch, SciPy, RealSense SDK, Open3D và Qt là thư viện nền tảng; mã model nằm trong repo.
 
-## Quy trình với camera thật
-
-1. Xuất bảng bằng `python3 project.py board`, in A4 **100% Actual size**, kiểm tra thanh 100 mm và cạnh marker 28 mm. Kích thước phải khớp `configs/default.yaml`.
-2. Cố định camera hướng vào vật trên bàn. Với D455 bắt đầu ở khoảng 0,5–0,8 m và đảm bảo cả vật cùng các marker nằm trọn ảnh. Vật phải cố định cùng bảng khi quay.
-3. Mở Studio, kết nối camera, chụp **nền trống** trước khi đặt vật. Giữ camera và ánh sáng ổn định. Khi nền trống có pose bảng, chương trình dùng homography `H = K[r1 r2 t]` để đăng ký phần bảng giấy khi quay, giữ nền phòng đứng yên; nền tham chiếu được lưu riêng theo view. Điều chỉnh ROI vật lý theo cm, khoanh ROI RGB nếu cần. Không đổi cấu hình camera giữa một phiên.
-4. Quay vật cùng bảng khoảng 10–15° mỗi lần và bấm Space. Chỉ view có đủ marker và lỗi chiếu lại nhỏ mới được lưu. Cần ≥3 hướng độc lập; nên thu đủ vòng và thêm cao độ để giảm vùng khuất.
-5. Ở tab phân đoạn, chọn từng ảnh, chạy **Tách bằng XLA**, dùng **Tô vật/Xóa nền** sửa thân kính, quai và lỗ thật rồi **Lưu nhãn đã kiểm tra**. Mask tự động có thể sai với kính yếu tương phản; kiểm tra trước khi đánh giá hình học.
-6. Bấm tái tạo. Model SDF được khởi tạo lại và tự học từ các mask/pose của phiên này. Mesh hiện trong tab 3; kéo chuột để xoay. File nằm ở `PHIEN_QUET/reconstruction/`.
-
-Nếu không có nền trống, XLA dùng tương phản cục bộ và contour; độ tin cậy thường thấp hơn. Trừ nền không giải được mọi trường hợp kính và nền biến đổi. Nhãn tay là nguồn kiểm chứng thiết yếu. Dùng **Phiên mới** trước khi đổi vật hoặc thư mục; dữ liệu cũ vẫn được giữ. Các ảnh/pose cũ vẫn mở được để gán nhãn lại; chương trình không tự dùng mask do các model cũ tạo ra.
-
-## Huấn luyện mô hình phân đoạn riêng
-
-Kiểm tra toàn bộ quy trình huấn luyện từ đầu bằng ảnh mô phỏng do chính dự án sinh, không tải dataset hay trọng số.
+Trên máy hiện tại có thể chạy trực tiếp:
 
 ```bash
-python3 project.py train --synthetic 512 --epochs 40 --device cuda \
+cd /home/anhbang/XLA_ML
+.venv/bin/python project.py studio
+```
+
+## Quét với D455 hiện có
+
+1. Đặt bán kính/chiều cao vùng quét đủ chứa **toàn bộ** vật hoặc nhóm vật. Chuẩn bị bàn đục phẳng và nền tĩnh có họa tiết: sách, hộp, giấy có chữ ở ngoài vùng vật. Không cần bảng marker. Nền ít texture hoặc nền cũng bằng kính không phù hợp với chế độ cầm tay.
+2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
+3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Khi đủ pose, nhấn Space để lưu góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
+4. Thu khoảng 50 góc, chia ít nhất hai độ cao và có ảnh từ phía trên. Mỗi góc nên khác rõ ràng, khoảng 10–15°. Thường xuyên quay lại vùng nhìn ban đầu để tái định vị vào anchor. Nếu mất dấu, quay camera về góc trước, không xoay vật để thay thế.
+5. Tab phân đoạn: chọn từng ảnh → **Tách bằng XLA** → tô vật/xóa nền → **Lưu nhãn đã kiểm tra**. Kiểm tra riêng miệng ly, quai, thân mỏng và vùng hai vật che nhau. Nhãn đã kiểm tra được ưu tiên khi tái tạo.
+6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
+
+**Chụp nền trống** chỉ hữu ích khi ảnh nền và ảnh có vật ở cùng góc, cùng vị trí camera. Nền không được dùng lại cho các góc khác. Có thể bỏ bước này và phân đoạn/kiểm tra nhãn thủ công; tránh nhấc vật rồi đặt lệch vị trí giữa các ảnh.
+
+Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng; **chưa có tối ưu pose graph toàn cục**. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
+
+Giao diện không lưu pose cũ khi tracking thất bại, không tiếp tục phiên cầm tay sau khi mất trạng thái tracker, không ghép camera khác nội tại hoặc hệ tọa độ robot khác. Có thể mở phiên cũ để gán nhãn/tái tạo; muốn chụp tiếp sau ngắt camera cầm tay, tạo phiên mới.
+
+## Mô hình riêng và dữ liệu huấn luyện
+
+- `segmentation.py`: Gaussian, Canny, Sobel, chênh nền khi cùng góc, hình thái học, contour và GrabCut GMM từng ảnh.
+- `networks.py`: **GlassMaskNet**, encoder–decoder nhỏ, 5 kênh RGB + Canny + chênh nền. Khởi tạo ngẫu nhiên; không dùng backbone tải sẵn.
+- `networks.py`, `tetrahedra.py`, `rendering.py`: **ObjectSDF**, lưới và renderer tự viết. Học lại hình học cho mỗi cảnh, không lấy template CAD có sẵn để khớp.
+
+Huấn luyện thử bằng dữ liệu mô phỏng tự sinh:
+
+```bash
+.venv/bin/python project.py train --device cuda --synthetic 512 --epochs 40 \
   --out models/glassmask_procedural.pt
 ```
 
-Ảnh mô phỏng chỉ dùng warp nền, tint và đường biên để minh họa trong suốt, chưa mô phỏng quang học đầy đủ. IoU validation trên ảnh mô phỏng **không phải** độ chính xác trên kính D455 thật. Checkpoint minh họa hiện tại được tạo từ trọng số ngẫu nhiên, không phải model tải sẵn.
+Ảnh mô phỏng là phép sinh ảnh/thay đổi màu và biên trong chương trình, **không phải mô phỏng quang học khúc xạ đầy đủ**. Checkpoint này chỉ dùng thử, cần dữ liệu kính thật của nhóm trước khi kết luận chất lượng thực tế.
 
-Để huấn luyện với ảnh thật, gán nhãn bằng GUI trên nhiều vật/phiên. Chọn các phiên train và validation khác nhau, tốt hơn nữa là giữ riêng vật thể kiểm tra.
-
-```bash
-python3 project.py dataset \
-  --train-scenes data/scans/PHIEN_A data/scans/PHIEN_B \
-  --validation-scenes data/scans/PHIEN_C --out data/training
-python3 project.py train --dataset data/training --epochs 100 --device cuda \
-  --out models/glassmask_real.pt
-```
-
-Bộ gom dữ liệu chỉ nhận nhãn `manual` đã được người dùng kiểm tra, chặn trùng phiên và trùng ảnh giữa hai phần. `labels.json` lưu nguồn nhãn, `split.json` lưu danh sách train/validation. Nhãn tự tạo có nguồn `synthetic_ground_truth`. Kết quả cùng vật ở nhiều góc chưa chứng minh tổng quát hóa sang vật mới.
-
-Mạng dùng BCE-with-logits + Dice, lưu checkpoint tốt nhất theo validation cùng CSV/report. Mọi lần `train` đều bắt đầu từ trọng số ngẫu nhiên. Có thể chọn checkpoint của nhóm trong Studio hoặc truyền `--mask-model` khi dựng. Nhãn tay được ưu tiên, không bị mạng tự ghi đè.
-
-## Tái tạo, kiểm chứng và dùng lại model SDF
-
-Chạy toàn quy trình không cần camera: tự tạo RGB có hiệu ứng trong suốt đơn giản, phân đoạn bằng XLA, học SDF và so với hai khối hộp chuẩn.
+Tạo tập dữ liệu thật từ nhãn đã kiểm tra. Chia theo **phiên/vật/cảnh**, không lấy hai khung gần nhau của cùng video đưa sang train và validation:
 
 ```bash
-python3 project.py demo --device cuda --iterations 1500 --grid 20 \
-  --image-size 96 --out outputs/demo_scratch
+.venv/bin/python project.py dataset \
+  --train-scenes data/scans/train_ly data/scans/train_chai \
+  --validation-scenes data/scans/val_vat_moi --out data/mask_dataset
+.venv/bin/python project.py train --device cuda --dataset data/mask_dataset \
+  --epochs 60 --out models/glassmask_real.pt
 ```
 
-Thêm `--gt-masks` để chỉ kiểm tra hình học bằng mask chuẩn. Khi đó không đánh giá mạng phân đoạn. Tái tạo dữ liệu thật và xuất lại model đã học:
+Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì hệ thống dùng XLA/nhãn tay. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
+
+## Tái tạo và kiểm chứng
 
 ```bash
-python3 project.py reconstruct data/scans/TEN_PHIEN --device cuda \
-  --out outputs/ket_qua
-python3 project.py reconstruct data/scans/TEN_PHIEN --device cuda \
-  --mask-model models/glassmask_real.pt --out outputs/ket_qua_mang_rieng
-python3 project.py export outputs/ket_qua/scene_sdf.pt --resolution 40 \
-  --device cuda --out outputs/mesh_luoi_day_hon.ply
-python3 project.py evaluate --mesh outputs/ket_qua/mesh.ply \
-  --reference /DUONG_DAN/mau_chuan.ply --out outputs/ket_qua/evaluation.json
+# Phiên cầm tay: ghi rõ chấp nhận pose ước lượng
+.venv/bin/python project.py reconstruct data/scans/scene_x \
+  --device cuda --allow-estimated-poses --out outputs/scene_x
+
+# Dùng mạng phân đoạn do nhóm huấn luyện
+.venv/bin/python project.py reconstruct data/scans/scene_x \
+  --device cuda --allow-estimated-poses --mask-model models/glassmask_real.pt \
+  --grid 40 --image-size 160 --iterations 3000 --out outputs/scene_x_refined
+
+# Tự sinh cảnh hai vật, phân đoạn và tái tạo; có CAD chuẩn độc lập
+.venv/bin/python project.py demo --device cuda --out outputs/validation \
+  --grid 32 --image-size 128 --iterations 2000
+
+# Đối chiếu không crop: cùng ảnh tổng hợp và seed
+.venv/bin/python project.py demo --device cuda --full-frame --out outputs/validation_full_frame \
+  --grid 32 --image-size 128 --iterations 2000
+
+# Kiểm tra riêng hình học với mask chuẩn
+.venv/bin/python project.py demo --device cuda --gt-masks --out outputs/geometry_only
+
+# Đo theo mm; hai mesh phải có cùng hệ tọa độ và đơn vị mét
+.venv/bin/python project.py evaluate --mesh outputs/scene_x/mesh.ply \
+  --reference data/reference.ply --out outputs/scene_x/metric.json
 ```
 
-Pose từ ArUco, hiệu chuẩn robot hoặc dữ liệu chuẩn mới được nhận mặc định. `--allow-estimated-poses` chỉ dành cho thí nghiệm với pose ước lượng; không coi là hiệu chuẩn chuẩn. Không ghép nhiều world frame trong một lần dựng.
+Mặc định, mạng phân đoạn nhận crop theo ROI; tập dữ liệu thật giữ lại ROI tương ứng khi huấn luyện. Phần SDF chiếu cả khối giới hạn của lưới (kể cả biên biến dạng), thêm margin rồi crop trước khi thu nhỏ. Nội tại được dịch principal point và scale đúng; MSE nhân tỷ lệ diện tích crop/toàn ảnh. Cách này giữ thêm pixel cho vật nhỏ. Do lấy mẫu và đuôi mềm của renderer, loss số học không hoàn toàn trùng loss toàn ảnh; dùng `--full-frame` để đối chiếu.
 
-Để thử lưới dày hơn sau khi mask/pose đã đúng, thêm `--grid 40 --image-size 144 --iterations 3000`; đây là cấu hình đã chạy kiểm chứng trên CUDA với dữ liệu mô phỏng.
+Mặc định, nếu có ít nhất 10 hướng độc lập, mỗi góc thứ 5 được **giữ lại và không đưa vào loss hình học**. Báo cáo tách IoU train và IoU ở góc giữ lại. Đây là kiểm tra góc mới của **cùng cảnh**, không phải khả năng tổng quát sang vật mới. `--holdout-stride 0` tắt bước này khi cần tái tạo bằng toàn bộ góc. `--no-envelope` và `--no-eikonal` dùng thí nghiệm loại từng loss cho báo cáo môn học.
 
-`--masks-dir` chỉ nhận mask được cung cấp tường minh. Người dùng phải kiểm tra nguồn; chương trình không khẳng định mask bên ngoài là nhãn chuẩn. Để đối chứng loss, lặp lại cùng dữ liệu với `--no-envelope`, `--no-eikonal`, giữ nguyên số bước, lưới, seed và nguồn mask. `contour_weight` trong YAML là thí nghiệm phụ của nhóm, mặc định 0 để giữ objective hình học theo bài báo.
+Đầu ra gồm `mesh.ply`, `mesh.obj`, `points.ply`, các thành phần trong `objects/`, `scene_sdf.pt`, `loss.csv`, `iou.csv`, `optimization.png`, `reprojections/` và `report.json`. `capture_quality.json` trong phiên ghi khoảng trống góc, khoảng cách và độ phủ độ cao. Thành phần liên thông không nhất thiết tương ứng một vật nếu bề mặt các vật dính nhau.
 
-File kết quả:
+Kiểm chứng trên RTX 3060 Laptop: cảnh tổng hợp hai vật, 12 ảnh **1280×720**, focal 640 px (FOV ngang 90°), **pose ground truth**, 10 góc tối ưu và 2 góc giữ lại, XLA cổ điển, G32/I128/2000 bước. Sai số pose cầm tay không nằm trong phép đo hình học này.
 
-- `scene_sdf.pt`: model **ObjectSDF của cảnh này**, gồm trọng số tự học, tâm/tỉ lệ mét và cấu hình; có thể trích lưới mới bằng `export`.
-- `mesh.ply`, `mesh.obj`, `points.ply`, `objects/`: mesh, đám mây điểm và các thành phần rời, mỗi thành phần 10000 điểm.
-- `features/`: Canny, Sobel, khác nền, ngưỡng, mask và overlay để giải thích bước XLA.
-- `reprojections/`: đường bao quan sát và mesh chiếu lại trên RGB.
-- `loss.csv`, `iou.csv`, `optimization.png`, `report.json`: loss, envelope, IoU huấn luyện, nguồn mask, thiết bị, mesh kín/tự giao và cấu hình.
-- `evaluation.json`: khoảng cách điểm–tam giác hai chiều theo mm, trung vị, P95, precision/recall/F-score ở 1/2/5 mm, không tự căn chỉnh hoặc đổi tỉ lệ để che sai hiệu chuẩn.
+| Đại lượng | XLA, toàn ảnh thu nhỏ | XLA, crop vùng lưới | GlassMaskNet, crop |
+|---|---:|---:|---:|
+| Median IoU train ở ảnh gốc | 0,8817 | 0,9088 | 0,9087 |
+| Mean IoU hai góc giữ lại | 0,8653 | 0,8714 | 0,8503 |
+| Khoảng cách mặt đối xứng trung bình với CAD | 3,250 mm | 3,453 mm | 3,071 mm |
+| P95 khoảng cách mặt | 7,353 mm | 6,704 mm | 6,593 mm |
+| Thành phần / mặt kín / tự giao | 2 / có / không | 2 / có / không | 3 / có / không |
+| Thời gian tối ưu và xuất kết quả | 37,4 s | 43,7 s | 41,7 s |
 
-IoU đường bao cao chưa chứng minh đúng theo mm. Mẫu chuẩn phải độc lập và cùng hệ tọa độ/đơn vị, ví dụ CAD hoặc bản sao được phủ mờ để quét đối chứng. Raw depth đo xuyên kính không phải ground truth. Silhouette chưa xác định duy nhất chiều dày, lòng ly hoặc vùng lõm khuất. Tăng lưới chỉ tăng độ phân giải biểu diễn, không tự thêm thông tin quan sát.
+Đây là một lần chạy seed 17, không phải trung bình nhiều cảnh. Crop giữ nhiều pixel hơn và giảm P95 ở cảnh này, nhưng khoảng cách trung bình của nhánh XLA chưa tốt hơn. Không kết luận crop cải thiện mọi thước đo; cần đối chiếu trên dữ liệu thật và mẫu chuẩn. Nhánh GlassMaskNet dùng dữ liệu huấn luyện tự sinh, còn một mảnh thừa khoảng 2,2 mm. Báo cáo giữ diện tích/kích thước từng thành phần để phát hiện mảnh thừa, không tự xóa chúng.
 
-## Liên hệ TORM và nội dung môn học
+Số đo trên **dữ liệu tổng hợp của dự án**, không phải số liệu TORM và không đại diện sai số kính thật. D455 đã kiểm tra đọc ba khung RGB-D khác nhau ở 1280×720 trên máy hiện tại; chưa có lần quét đa góc thật được xác nhận cho bố trí mới. Silhouette không quan sát được đầy đủ độ dày thành kính, lòng sâu và chỗ lõm khuất. IoU cao hoặc mesh kín không chứng minh đúng kích thước mm.
 
-Tham khảo [TORM, Qiao và cộng sự, DOI 10.1109/LRA.2025.3632680](https://doi.org/10.1109/LRA.2025.3632680), PDF người dùng cung cấp. Phần hình học theo ý tưởng cầu bao → MLP dự đoán SDF/dịch chuyển → zero-crossing trên lưới tứ diện → render silhouette → tối ưu:
+## Chuẩn bị gắn UR3
 
-- Eq. 2: `mean((M_render - alpha(t) * M_target)^2)` không cân bằng/trọng số pixel.
-- Eq. 3: alpha giảm tuyến tính từ 3 đến 1 trong 65% số bước; các con số là lựa chọn của nhóm vì bài báo không công bố đủ siêu tham số.
-- Eq. 4: Eikonal lấy gradient **SDF liên tục của mạng** tại điểm zero-crossing bằng autograd, với `create_graph=True`.
-- Eq. 5: tổng mask loss theo các view được chọn và Eikonal có hệ số.
+Giữ vật cố định. Gắn D455 cứng lên robot và hiệu chuẩn eye-in-hand. Quy ước mọi ma trận `T_a_from_b` đổi điểm từ hệ `b` sang hệ `a`; tịnh tiến theo **mét**, camera là hệ quang học RGB của D455, theo OpenCV: x phải, y xuống, z trước.
 
-**Khác với bài báo**: nhóm thay toàn bộ khối phân đoạn semantic bằng xử lý ảnh/mạng tự huấn luyện, tự viết renderer khoảng cách contour và không dùng bộ dự đoán gắp có sẵn. Renderer là surrogate có quyết định visibility rời rạc, không phải đạo hàm raster chính xác. Đây là dự án phát triển từ phương pháp TORM, không phải tuyên bố tái lập nguyên bản hay kết quả của tác giả. Không có lệnh điều khiển robot vật lý.
+```text
+T_base_from_camera = T_base_from_tcp @ T_tcp_from_camera
+T_camera_from_world = inv(T_base_from_camera) @ T_base_from_world
+```
 
-Khi báo cáo môn học, giải thích và đối chứng được từng bước: lọc/biên/ngưỡng/hình thái/đồ thị → dữ liệu gán nhãn → huấn luyện CNN từ đầu → camera/PnP/lỗi chiếu → hệ tọa độ mét → phép chiếu đa góc → trường SDF/gradient → trích mặt → sai số hình học. Ma trận `T_cam_from_world` biến đổi từ bàn/vật sang camera OpenCV; world có z hướng lên, camera có z hướng trước. Để liên hệ robot cần hiệu chuẩn riêng world→robot, không lấy trực tiếp tọa độ camera làm tọa độ robot.
+`world` đặt ở tâm vùng vật trên bàn, z hướng lên. TCP dùng trong dữ liệu robot phải đúng TCP đã dùng khi hiệu chuẩn; không lẫn tool0/flange với TCP có offset.
 
-## Kiểm thử và làm việc nhóm
+Solver `hand-eye` nhận ít nhất 8 cặp `T_base_from_tcp` và `T_camera_from_target`, target cố định, robot quay quanh ít nhất hai trục. Pose target có thể lấy từ PnP bàn cờ thông thường trong bước hiệu chuẩn hoặc từ phép đo tương đương; không cần target xuất hiện trong quá trình quét vật. Script không tự thu dữ liệu hiệu chuẩn trên robot.
+
+`samples.json` là danh sách các đối tượng có hai khóa ma trận trên. `world.json` là ma trận 4×4 `T_base_from_world` đo cho vùng vật:
 
 ```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python project.py hand-eye --samples data/ur3/samples.json \
+  --world data/ur3/world.json --tcp-frame camera_mount_tcp \
+  --out data/ur3/calibration.json
 ```
 
-Các kiểm thử gồm: không import model zoo/tải pretrained, pose/PnP với marker tự dựng, union raster/gradient, tính kín của tứ diện, công thức loss, huấn luyện SDF cải thiện từ cầu, khôi phục model của nhóm, nhãn không rõ nguồn bị từ chối và thao tác gán nhãn/capture. Kiểm thử CUDA cần quyền truy cập GPU trên máy.
+File hiệu chuẩn chứa `format: transparent3d-eye-in-hand-v1`, `tcp_frame`, `T_tcp_from_camera`, `T_base_from_world` và sai số nhất quán target. Sai số nội bộ này chưa thay thế kiểm chứng bằng mẫu độc lập.
 
-| Thành viên | Nhánh |
-|---|---|
-| Chủ repo `bangrbt` | `work/bangrbt` |
-| Kiều Minh Dũng (`kieudung12`) | `work/kieu-minh-dung` |
-| Đỗ Việt Anh | `work/do-viet-anh` |
+Bridge RTDE tùy chọn chỉ đọc trạng thái:
 
-Mỗi người sửa trên nhánh riêng, mở pull request vào `main`, có thành viên khác review. Chỉ đẩy mã, cấu hình và kiểm thử. Dữ liệu, checkpoint tự huấn luyện, kết quả và bản lưu mã cũ không đưa lên Git. Mã chính ở `transparent3d/`, chỉ một điểm chạy là `project.py`; `scripts/run_studio.py` là cầu nối ngắn cho shortcut desktop cũ.
+```bash
+.venv/bin/python -m pip install ur_rtde
+.venv/bin/python scripts/ur3_pose_bridge.py --host 192.168.1.10 \
+  --tcp-frame camera_mount_tcp --out data/ur3/robot_pose.json
+```
+
+Trong GUI, chọn **UR3 · tay–mắt** và nhập hai đường dẫn JSON. Bridge ghi atomic packet gồm `actual_TCP_pose: [x,y,z,rx,ry,rz]`, vận tốc, `stationary`, `tcp_frame`, `timestamp_unix`. Rotation là **vector quay radian**, không phải Euler. GUI chỉ nhận robot đã dừng, pose mới và timestamp lệch ảnh ≤0,5 s. Chạy bridge trên cùng máy để dùng cùng đồng hồ host. Đây là chụp robot dừng bằng timestamp phần mềm, chưa phải đồng bộ phần cứng.
+
+Bridge dùng API receive trong [tài liệu chính thức ur_rtde](https://sdurobotics.gitlab.io/ur_rtde/pages/getting_started/quick_start.html). Chưa thử với UR3 thật; hiện đã kiểm tra biến đổi SE(3), solver tay–mắt bằng dữ liệu có ground truth, kiểm tra freshness/TCP và điều kiện robot dừng. Dự án chưa phát lệnh chuyển động robot.
+
+## Kiểm tra và cấu trúc
+
+```bash
+QT_QPA_PLATFORM=offscreen OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 \
+  .venv/bin/python -m unittest discover -s tests -v
+```
+
+Các kiểm tra gồm PnP có outlier, tracking ORB/depth thực sự trên ảnh tổng hợp, mất dấu/tái định vị và một vòng camera 360°, mặt bàn/tâm, tay–mắt, dữ liệu UR, gradient renderer, lưới kín, học hình học, chia góc giữ lại, dữ liệu huấn luyện và hành vi giao diện. Test CUDA tự bỏ qua khi tiến trình không truy cập được GPU; `doctor --device cuda` kiểm tra GPU riêng.
+
+```text
+project.py                  Một entry point
+configs/default.yaml        Cấu hình camera, XLA, huấn luyện, SDF
+transparent3d/
+  camera.py                 D455/D435i qua RealSense SDK
+  calibration.py            Mặt bàn, hand–eye, hệ tọa độ UR
+  tracking.py               Landmark nền và ORB/PnP
+  quality.py                Độ phủ góc chụp
+  segmentation.py           XLA cổ điển và inference mạng của nhóm
+  networks.py, training.py  Mạng và huấn luyện từ đầu
+  tetrahedra.py             Marching Tetrahedra
+  rendering.py              Renderer PyTorch tự viết
+  reconstruction.py         Loss, tối ưu CUDA và xuất kết quả
+  evaluation.py             Đo mặt theo mm
+  scene.py, synthetic.py    Dữ liệu và thí nghiệm có ground truth
+  studio.py, cli.py         GUI và CLI
+scripts/ur3_pose_bridge.py   Đọc pose UR3 qua RTDE
+scripts/repair_cuda_uvm.sh   Công cụ sửa UVM cho máy hiện tại
+tests/                     Kiểm chứng hình học, tracking, GUI
+```
+
+Mã/model tải sẵn và thư mục archive của các phiên bản cũ đã xóa. Các output thử nghiệm cũ đã dọn; giữ lại các phiên ghi gốc trong `data/scans`, point cloud gốc còn lưu trong `outputs/real_captures`, model GlassMaskNet hiện hành do nhóm tự huấn luyện và kết quả kiểm chứng mới. Git chỉ chứa code, cấu hình, kiểm tra và hướng dẫn; không chứa dữ liệu, checkpoint, môi trường hoặc output.
+
+Nhóm làm trên nhánh riêng, mở pull request về `main`; xem [quy ước đóng góp](.github/CONTRIBUTING.md).
