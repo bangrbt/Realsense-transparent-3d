@@ -14,7 +14,7 @@ from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial.transform import Rotation
 from transparent3d.calibration import unproject
-from transparent3d.geometry import validate_pose
+from transparent3d.geometry import validate_pose,workspace_roi
 from transparent3d.scene import read_json,write_json
 from transparent3d.support_plane import depth_support_plane
 
@@ -209,6 +209,14 @@ def heldout_errors(poses,edges,K,D):
     return np.array(values)
 
 
+def workspace_exclusion(directory,record,image,K,config):
+    """Exclude the complete object search volume without consulting labels."""
+    path=Path(directory)/'workspace.json'
+    volume=read_json(path) if path.is_file() else config['workspace']
+    return workspace_roi(image.shape[:2],validate_pose(record['T_cam_from_world']),K,
+                         float(volume['radius_m'])*1.1,float(volume['height_m'])*1.1)
+
+
 def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_count=2500,config=None,checkpoint=None):
     from transparent3d.annotations import AnnotationSession
     from transparent3d.config import load_config
@@ -217,7 +225,9 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     records=read_json(directory/'frames.json');intr=read_json(directory/'intrinsics.json')
     init=read_json(directory/'initialization/frame.json');anchor=validate_pose(init['T_cam_from_world'])
     K=np.array([[intr['fx'],0,intr['cx']],[0,intr['fy'],intr['cy']],[0,0,1.]],float);D=np.array(intr.get('coeffs',[0.]*5))
-    session=AnnotationSession(directory,config,checkpoint);labels=read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
+    exclude_workspace=config.get('pose_refinement',{}).get('exclude_workspace',False)
+    session=None if exclude_workspace else AnnotationSession(directory,config,checkpoint)
+    labels={} if exclude_workspace else (read_json(directory/'labels.json') if (directory/'labels.json').exists() else {})
     frames=[];planes=[];original=[anchor];cache=output/'features';cache.mkdir(exist_ok=True)
     names=['__initialization__']+[r['stem'] for r in records]
     for index,name in enumerate(names):
@@ -228,7 +238,8 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
             mask=np.zeros(image.shape[:2],np.uint8)
         else:
             record=records[index-1];image=cv2.imread(str(directory/'color'/f'{name}.png'));depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
-            if name in labels and labels[name].get('source')=='manual': mask=cv2.imread(str(directory/labels[name]['path']),0)
+            if exclude_workspace and image is not None:mask=workspace_exclusion(directory,record,image,K,config)
+            elif name in labels and labels[name].get('source')=='manual': mask=cv2.imread(str(directory/labels[name]['path']),0)
             else: mask,_=session.predict(record)
             original.append(validate_pose(record['T_cam_from_world']))
         if image is None or depth is None or mask is None: raise ValueError(f'Thiếu ảnh/depth/mask {name}')
@@ -290,7 +301,8 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
             image=cv2.imread(str(directory/'initialization/empty_table_color.png'));depth=cv2.imread(str(directory/'initialization/empty_table_depth.png'),-1);mask=np.zeros(image.shape[:2],np.uint8)
         else:
             image=cv2.imread(str(directory/'color'/f'{name}.png'));depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
-            mask=cv2.imread(str(directory/labels[name]['path']),0) if name in labels and labels[name].get('source')=='manual' else session.predict(records[index-1])[0]
+            if exclude_workspace:mask=workspace_exclusion(directory,records[index-1],image,K,config)
+            else:mask=cv2.imread(str(directory/labels[name]['path']),0) if name in labels and labels[name].get('source')=='manual' else session.predict(records[index-1])[0]
         orb_frames[index]=extract_features(name,image,depth,mask,K,D,intr['depth_scale'],4000,'orb')
         return orb_frames[index]
     isolated=sorted(set(range(len(frames)))-reachable())
@@ -323,6 +335,8 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     require_plane=(config or {}).get('pose_refinement',{}).get('require_support_plane',False)
     if require_plane and not plane_supported:accepted=False
     report={'method':'SIFT_ORB_opaque_background_RGBD_rigid_PnP_robust_pose_graph','accepted':accepted,
+            'foreground_exclusion':'projected_workspace_without_labels' if exclude_workspace else 'segmentation_or_reviewed_masks',
+            'manual_labels_used':not exclude_workspace and bool(labels),
             'reference':'empty_table_initialization','views':len(records),'edges':len(edges),'candidate_pairs':len(pairs),
             'heldout_pair_median_px_before':float(np.median(before)),'heldout_pair_median_px_after':float(np.median(after)),
             'heldout_pair_p90_px_before':float(np.percentile(before,90)),'heldout_pair_p90_px_after':float(np.percentile(after,90)),

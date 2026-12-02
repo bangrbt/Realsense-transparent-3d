@@ -8,7 +8,7 @@ flowchart LR
   U[UR3: TCP pose + hiệu chuẩn tay–mắt] --> P[T_camera_from_world]
   B --> G[Pose graph + mặt bàn đo từ depth nền]
   G --> P
-  A --> C[Canny / Sobel / GrabCut / nhãn tay / GlassMaskNet tự huấn luyện]
+  A --> C[Depth lỗi + điểm nhô mặt bàn → đồng thuận đa góc → GrabCut RGB]
   C --> M[Silhouette từng góc]
   P --> S[ObjectSDF + biến dạng lưới tứ diện]
   M --> S
@@ -29,7 +29,7 @@ Q. Qiao và cộng sự, **TORM: Transparent Objects Reconstruction and Manipula
 |---|---|---|
 | Cách đặt vật/camera | Vật cố định; D455 trên tay máy, camera chụp nhiều góc | Giữ bố trí này; hiện cầm tay, tương lai gắn UR3 |
 | Pose thực nghiệm | Động học tay máy sau hand–eye | ORB/SIFT + depth **nền đục** + PnP/pose graph và mặt bàn; nguồn robot tay–mắt riêng |
-| Phân đoạn | Grounding DINO → SAM | XLA cổ điển, người dùng kiểm tra nhãn, GlassMaskNet tự huấn luyện |
+| Phân đoạn | Grounding DINO → SAM | Mặc định RGB-D đa góc → GrabCut GMM tự đặt seed; nhãn kiểm tra và GlassMaskNet tự huấn luyện là tùy chọn |
 | Hình học | MLP ba lớp dự đoán SDF và biến dạng tứ diện | ObjectSDF ba lớp, Marching Tetrahedra và trọng số học từ đầu cho từng cảnh |
 | Loss | Envelope theo thời gian + Eikonal, Eq. 2–5 | MSE `mean((M_render-alpha*M_target)^2)`, alpha giảm tuyến tính, Eikonal tại mặt zero; mặc định lấy mẫu vùng chứa lưới và nhân trọng số diện tích, có `--full-frame` đối chiếu |
 | Renderer | Dựng silhouette khả vi | Mã PyTorch của dự án: raster union và gradient xấp xỉ khoảng cách biên |
@@ -67,12 +67,57 @@ cd /home/anhbang/XLA_ML
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
 3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Nhấn **Space một lần** để lưu góc đầu và bật tự quét. Máy tự chọn ảnh rõ, pose ổn định và hướng mới; **A** bật/tạm dừng tự quét, Space vẫn chụp từng góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
 4. Thu khoảng 50 góc, chia ít nhất hai độ cao và có ảnh từ phía trên. Mỗi góc nên khác rõ ràng, khoảng 10–15°. Thường xuyên quay lại vùng nhìn ban đầu để tái định vị vào anchor. Nếu mất dấu, quay camera về góc trước, không xoay vật để thay thế.
-5. Tab **Phân đoạn và gán nhãn**: bấm **Tự phân đoạn toàn bộ ảnh** để xử lý cả phiên ở luồng nền. Chọn ảnh để xem mask phủ màu: vàng là dự đoán chưa kiểm tra, xanh là nhãn đã kiểm tra, đỏ là mask có cảnh báo. Có thể tái tạo ngay; chỉ dùng **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** cho những mask cần sửa. Các nhãn đã kiểm tra được giữ nguyên khi chạy lại batch và được ưu tiên khi tái tạo.
+5. Có thể bấm thẳng **Tái tạo**: mặc định chương trình tự chọn vật trong ROI, đặt viền theo RGB-D đa góc rồi tối ưu 3D, **không yêu cầu đánh nhãn hoặc huấn luyện GlassMaskNet trước**. Muốn xem viền trước, vào tab **Phân đoạn và gán nhãn**, bấm **Tự phân đoạn toàn bộ ảnh**. Các tác vụ chạy ở luồng nền. **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** là công cụ sửa tùy chọn; nhãn đã xác nhận được giữ nguyên.
 6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
 
 Mask tự động được lưu ở `predictions/`, ảnh phủ màu ở `predictions/overlays/`, thông tin nguồn ở `predictions.json`. Chúng không được tự đánh dấu đã kiểm tra hoặc đưa vào tập nhãn huấn luyện. Bấm thẳng **Tái tạo** cũng tự thực hiện bước phân đoạn và lưu mask trước khi tối ưu. Tái tạo dùng lại mask khi RGB, ROI, nền và phương pháp/trọng số vẫn khớp; thay đầu vào sẽ làm cache hết hiệu lực. Khi phân đoạn hoặc tái tạo, Studio dừng camera để thông báo mất tracking không che tiến trình.
 
-Ảnh nền chụp riêng vẫn chỉ được ghép trực tiếp với cùng góc camera. Backend mới còn dựng nền đục 3D từ RGB-D bàn trống và các phần ngoài **toàn bộ thể tích vật** trong phiên, rồi tái chiếu nền vào mỗi camera bằng K/pose, z-buffer và hiệu chỉnh sáng. Không lấy RGB xuyên qua vật làm nền học. Đây là tham chiếu XLA, không phải mesh vật. Nền trống không nhìn thấy hết phòng hoặc pose sai vẫn gây nhầm phân đoạn; các vùng kính/lỗ xuyên mơ hồ được đánh dấu cần kiểm tra.
+Phân đoạn RGB-D mặc định không trừ trực tiếp ảnh phòng cũ khỏi ảnh có vật. Nhánh trừ/tái chiếu nền vẫn có để đối chiếu (`segmentation.automatic_rgbd: false`); ảnh nền ghép trực tiếp phải cùng góc camera. Không dùng lại ảnh có vật đã chuyển vị trí làm nền sạch. Khi khởi tạo bàn, đưa vật cần quét ra khỏi vùng nhìn rồi mới đặt vào tâm. Giữ vật và nền cố định trong phần chụp có vật.
+
+## Tự chọn vật và đặt viền bằng RGB-D
+
+`automatic_rgbd.py` thực hiện quy trình không đọc nhãn tay, CAD hay trọng số ngoài:
+
+1. Hiệu chỉnh pose cầm tay bằng nền đục trước khi phân đoạn. Mặc định pose graph loại toàn bộ thể tích tìm vật đã chiếu ra ảnh, không cần mask hoặc nhãn tay để khởi động. Lọc nhiễu depth cục bộ, giữ riêng pixel mất depth gốc và pixel bị loại do nhiễu. Tín hiệu gồm vùng mất depth thực sự và các điểm đo nhô khỏi mặt bàn trong ROI; điểm xuyên xuống mặt bàn không được coi là bề mặt vật.
+2. Chiếu lưới thô trong world frame vào các góc, giữ vùng được nhiều góc xác nhận để chọn vật. Thay đổi biểu hiện ảnh của kính giữa các góc không được ghép thành điểm đo 3D. Ngưỡng đồng thuận là heuristic, có nhánh chặt hơn khi tín hiệu đo dày để hạn chế ghép nhầm hai vật sát nhau.
+3. Dùng vùng 3D đã chọn tạo seed tự động cho GrabCut GMM trên từng ảnh RGB. Các seed foreground còn cần tín hiệu RGB-D độc lập để tránh ép nền giữa hai vật thành foreground. Sau một vòng kiểm tra đa góc, đặt lại biên theo RGB và xuất mask/đường viền.
+4. ObjectSDF học từ các mask này, K và pose. Mẫu depth bổ sung loss phải qua kiểm tra cục bộ, loại nền, xác nhận bởi ít nhất hai góc train khác và lọc outlier không gian. Thiếu depth hợp lệ thì giữ thiếu, không nội suy bề mặt kính để lấp lỗ.
+
+Các góc giữ lại của bước tối ưu 3D không tham gia dựng đề xuất dùng chung, kể cả vòng tinh chỉnh RGB của đề xuất. Chúng chỉ truy vấn đề xuất và phân đoạn ảnh riêng của mình. Thay đổi RGB/depth/pose của một ảnh làm hết hiệu lực cache liên quan. Mask tự động vẫn ghi `human_reviewed: false`; không tự đưa dự đoán vào tập nhãn thật để huấn luyện mạng.
+
+Trong GUI, vùng phủ màu kèm đường viền hiển thị vật đã chọn. Chức năng xem ảnh chỉ đọc mask đã lưu và kiểm tra tính toàn vẹn; nó không chạy tối ưu đa góc trên luồng giao diện. Khi bấm tái tạo, chương trình kiểm tra lại toàn bộ ngữ cảnh RGB-D và pose. Mặc định **Dùng mạng đã học của phiên** tắt; chỉ bật nếu chủ động muốn dùng model riêng đã huấn luyện từ nhãn của phiên. Mô hình này không bắt buộc cho quy trình RGB-D.
+
+```bash
+# Xuất mask, overlay có viền, tọa độ contour và danh sách vật; không thay ảnh/nhãn gốc.
+.venv/bin/python project.py auto-segment data/scans/scene_x --device cuda \
+  --out outputs/scene_x_auto
+# CLI và GUI tự hiệu chỉnh pose nền cho phiên cầm tay có khởi tạo RGB-D.
+# Dùng --pose-file đường_dẫn/refined_frames.json để chỉ định pose sẵn có.
+```
+
+`automatic_selection/report.json` ghi góc dùng để dựng đề xuất, nhóm vật và báo cáo lọc depth. Nhiều vật trong ROI có thể được giữ lại; proposal không dùng template chai hay giả định luôn có một vật đặc. Nếu không tìm được thể tích nhất quán, chương trình báo thiếu bằng chứng thay vì tạo một hình đoán và gắn nhãn thành công. Vật chạm biên vùng tìm kiếm cần tăng ROI và quét lại phần bị thiếu.
+
+Khi đọc D455, SDK chạy disparity → spatial filter → depth; tắt lấp lỗ và không tái dùng frame cũ bằng temporal filter khi camera di chuyển. Ảnh `depth_raw/` giữ nguyên, bản lọc lưu riêng ở `depth_filtered/` và được dùng cho tracking. Các lựa chọn bộ lọc dựa trên [tài liệu RealSense](https://dev.realsenseai.com/docs/post-processing-filters/). Khi kết thúc xử lý, Studio giải phóng CUDA cache không còn dùng để tránh giữ gần hết VRAM giữa các phiên.
+
+Kiểm chứng trên dữ liệu hiện có, **không dùng nhãn tay để sinh mask mới**: trên cùng 7 ảnh ly đã được sửa bằng tay, IoU mask tăng từ khoảng **38,5% lên 92,4%** sau quy trình pose nền và phân đoạn hoàn toàn tự động; trên 49 ảnh chai có pose hợp lệ, bản tự động dùng pose đã lưu đạt khoảng **85,6%**. Đây là hai cảnh dùng kiểm tra phát triển thuật toán, chưa xác nhận mọi vật mới hoặc mọi điều kiện ánh sáng. Số đo người dùng cung cấp (ly 118 mm, miệng 65 mm; chai 205 mm) chỉ dùng đánh giá sau tối ưu, không đưa vào loss hoặc scale mesh để khớp.
+
+Các lần tái tạo 1200 bước đã chạy trên CUDA RTX 3060 Laptop, dùng pose nền được hiệu chỉnh rồi tối ưu SDF/pose. Kiểm tra kích thước sau tối ưu; phân biệt rõ nguồn pose và bản đang chọn:
+
+| Vật | Chiều cao đo thật | Chiều cao mesh | Sai số chiều cao tuyệt đối |
+|---|---:|---:|---:|
+| Ly, bản đang chọn, pose đã lưu | 118 mm | 124,02 mm | 6,02 mm |
+| Ly, pose và mask hoàn toàn tự động | 118 mm | 125,41 mm | 7,41 mm |
+| Chai, mask tự động, pose đã lưu | 205 mm | 208,85 mm | 3,85 mm |
+
+Đây là sai số **một kích thước**, chưa phải sai số toàn bộ bề mặt. Vùng 10% chiều cao trên cùng của ly có đường kính Feret lớn nhất 69,86 mm, nhưng đại lượng này không tương đương phép đo miệng ly 65 mm; đường kính miệng và độ dày thành chưa được xác nhận. Cùng 7 ảnh kiểm tra, IoU hình chiếu mesh ly tăng từ 35,3% lên 89,9%; kích thước bao giảm từ 183,2 × 191,3 × 126,0 xuống 68,1 × 68,5 × 124,0 mm. Đây là kiểm tra ảnh, không thay cho ground truth 3D.
+
+Giữ riêng thí nghiệm chai tự động: tuy chiều cao tốt hơn, IoU hình chiếu so với 49 nhãn kiểm tra là 85,6%, thấp hơn 89,6% của bản dùng nhãn tay. Vì vậy bản chai đang được chọn không bị thay bằng thí nghiệm này. Phiên ly được cập nhật với bản mới; kết quả cũ và toàn bộ dự đoán cũ được lưu ở `outputs/automatic_rgbd/cup/baseline_selected_reconstruction/` và `baseline_predictions/`. `outputs/automatic_rgbd/validation_summary.json` ghi nguồn dữ liệu, phép đo, kiểm tra bảo toàn đầu vào và các hạn chế. Các tệp dữ liệu/thí nghiệm chỉ có trên máy thực nghiệm, không nằm trong Git.
+
+Trong `cup/label_free_pipeline/`, cả pose nền, mask và 3D đều chạy không dùng nhãn tay. Bản này còn một mặt rời bên trong kích thước khoảng 9,2 × 5,5 × 8,6 mm; hệ thống báo `needs_review`, giữ đầy đủ hình học và không chọn thay mesh ly 124,02 mm. Không xóa phần đó bằng quy tắc giữ vật lớn nhất để che lỗi. IoU ở góc giữ lại là 85,3% đối với mask tự động; đây vẫn không xác nhận được mặt trong đúng. Pose đã lưu trong các thí nghiệm trước có thể dùng nhãn xác nhận để loại foreground khi tìm matching nền, nên chúng được ghi riêng khỏi quy trình hoàn toàn không nhãn. Trong lần thử chưa hiệu chỉnh pose, phân đoạn ly chỉ đạt 43,5% trên cùng 7 ảnh: pose nền là điều kiện quan trọng, không thể sửa bằng tăng số bước SDF.
+
+`rim_constraints.py` bổ sung bằng chứng RGB tùy trường hợp: Canny → contour → ellipse gần đỉnh foreground, rồi giao tia camera với mặt phẳng và fit đường tròn 3D robust qua nhiều góc train. Cần ít nhất sáu quan sát, phủ góc đủ rộng, sai số fit trong ngưỡng và không có nhiều vật cần các mặt đỉnh khác nhau. Chỉ khi qua các kiểm tra này, giả thuyết vành trên nằm ngang mới giới hạn phần đỉnh visual hull. Thân vật vẫn do SDF học; không dùng mẫu hình trụ. Vật không có vành tròn phù hợp bỏ qua bước này. Báo cáo ghi rõ giả thiết, các ellipse, góc được nhận/loại và sai số fit; phép này chưa chứng minh hốc rỗng hoặc độ dày kính đúng.
+
+Chỉ silhouette từ các camera nhìn xuống có thể cho phép một phần đỉnh hình nón cao hơn vành thật. Bằng chứng vành RGB giúp giảm phần hình học không được đường bao xác định. Đây vẫn là ước lượng phụ thuộc pose và chất lượng biên; `reconstruction.rgb_rim_constraints: false` dùng để đối chiếu. Checkpoint ghi mặt giới hạn đã dùng để xuất lại đúng mesh. Các benchmark chỉ kiểm tra hình học từ GT mask/pose tắt tín hiệu vành RGB để giữ đúng phạm vi đánh giá.
 
 Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng. Khi tái tạo có thể tối ưu pose graph ngoại tuyến trên nền đục: SIFT hai chiều, ORB bổ sung khi thiếu texture, RANSAC 3D/PnP và tối ưu SE(3) robust, cố định frame bàn trống. Các matching dự trữ dùng chọn/kiểm tra cạnh và quyết định chấp nhận; đây là validation nội bộ, không phải ground truth độc lập. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
 
@@ -108,7 +153,9 @@ Hiệu chỉnh đồng thời cố định camera đầu, giới hạn **từng 
 
 Với phiên cầm tay trên bàn đục, RANSAC/SVD đo pháp tuyến và độ cao camera từ depth nền ở từng ảnh, loại vùng vật theo mask. Pose graph kết hợp các quan sát mặt bàn với cạnh matching nền. Khi ít nhất 80% view có quan sát bàn, bước tối ưu đồng thời khóa độ nghiêng/độ cao camera, chỉ cho sửa yaw và vị trí ngang; không dùng mask để thay đổi các đại lượng metric đã đo này. `pose_refinement.require_support_plane: true` yêu cầu đủ quan sát bàn trước khi tiếp tục. Các pháp tuyến, độ cao và độ phẳng được lưu trong `support_planes.json`.
 
-Xuất mesh có thể hàn các khe số học với khoảng cách tối đa **0,05 mm**, chỉ nhận kết quả nếu mesh kín, hết tự giao và giữ số thành phần. Đây là xử lý sai số số học, không làm mịn hình hoặc sửa sai hình học lớn. `mesh_cleanup` trong báo cáo ghi ngưỡng thực tế; lỗi lớn hơn vẫn bị báo cần kiểm tra.
+Xuất mesh có thể hàn các khe số học với khoảng cách tối đa **0,05 mm**, chỉ nhận kết quả nếu mesh kín, hết tự giao và giữ các thành phần có kích thước phân giải được. Chỉ được bỏ đảo rời nhỏ hơn 0,05 mm theo cả ba chiều, có diện tích nhỏ hơn bình phương dung sai và dưới một phần triệu diện tích thành phần lớn nhất. Đây là xử lý lỗi số học dưới độ phân giải, không làm mịn hình hoặc sửa sai hình học lớn. `mesh_cleanup` ghi rõ ngưỡng và đảo đã bỏ; lỗi lớn hơn vẫn bị báo cần kiểm tra.
+
+Khi bật ràng buộc mặt bàn, trường SDF mới còn được giao với nửa không gian trên bàn, dung sai 1 mm. Vì vậy mesh không được xuyên bàn sâu do chọn snapshot khớp mask nhưng sai đáy. Đây là ràng buộc hình học dựa vào mặt bàn đã đo, không phải phép đo độ chính xác 1 mm. Checkpoint mới lưu riêng `support_plane_clip_m` để xuất lại đúng mesh; checkpoint cũ giữ cách xuất cũ.
 
 Chạy riêng hiệu chỉnh nền qua CLI, không thay `frames.json` gốc:
 
@@ -159,7 +206,7 @@ Tạo tập dữ liệu thật từ nhãn đã kiểm tra. Chia theo **phiên/v�
   --epochs 60 --out models/glassmask_real.pt
 ```
 
-Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì hệ thống dùng XLA/nhãn tay. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
+Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì mặc định dùng lựa chọn vật RGB-D tự động, có ưu tiên nhãn đã xác nhận nếu phiên đã có. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
 
 ## Dữ liệu kính công khai và kiểm chứng vật mới
 
@@ -215,7 +262,7 @@ Một phần ảnh được giữ riêng khỏi cập nhật trọng số để 
 
 Nếu các nhãn huấn luyện đều có một vật liền, không có lỗ xuyên, checkpoint ghi nhận điều đó để loại đốm rời nhỏ và lấp lỗ dự đoán sai. Với nhãn có quai/lỗ hoặc nhiều vật, hệ thống giữ topology và các thành phần. Không áp dụng giả định thân kín cho mọi vật.
 
-Model của phiên được lưu trong `segmentation_model/`, đăng ký qua `segmentation_model.json`. Studio và CLI tự dùng nó khi chưa chỉ định checkpoint khác; có thể bỏ chọn **Dùng mạng đã học của phiên** để đối chiếu XLA. Học xong, GUI tự phân đoạn lại các ảnh chưa xác nhận. Mọi nhãn đã sửa được giữ nguyên.
+Model của phiên được lưu trong `segmentation_model/`, đăng ký qua `segmentation_model.json`. Bật **Dùng mạng đã học của phiên** để dùng nó khi chưa chỉ định checkpoint khác; mặc định chương trình ưu tiên quy trình RGB-D không cần nhãn. Học xong, GUI có thể phân đoạn lại các ảnh chưa xác nhận. Mọi nhãn đã sửa được giữ nguyên.
 
 ```bash
 .venv/bin/python project.py learn-scene data/scans/scene_x --device cuda \

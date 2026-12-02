@@ -27,23 +27,40 @@ def make_mesh(vertices, faces):
 
 
 def clean_surface(mesh):
-    """Weld only numerical seams, ≤0.05 mm; keep component count and require closure.
+    """Weld numerical seams ≤0.05 mm; preserve all resolved components.
 
     This does not smooth the shape or repair macroscopic intersections. If a
     valid candidate is unavailable, return the original and retain its flags.
+    A disconnected island smaller than 0.05 mm in every direction, with both
+    negligible relative area and sub-tolerance area, is a numerical artifact.
     """
     info={'weld_tolerance_m':0.,'triangles_before':len(mesh.triangles),
-          'triangles_after':len(mesh.triangles),'maximum_allowed_weld_mm':.05}
-    if mesh.is_watertight() and not mesh.is_self_intersecting():return mesh,info
-    component_count=len(mesh.cluster_connected_triangles()[1])
+          'triangles_after':len(mesh.triangles),'maximum_allowed_weld_mm':.05,
+          'removed_numerical_components':[]}
+    working=o3d.geometry.TriangleMesh(mesh);labels,counts,areas=mesh.cluster_connected_triangles()
+    labels=np.asarray(labels);areas=np.asarray(areas);vertices=np.asarray(mesh.vertices);faces=np.asarray(mesh.triangles)
+    removed=[];drop=np.zeros(len(faces),bool)
+    for i in range(len(counts)):
+        if areas[i]>=min(5e-5**2,float(areas.max())*1e-6):continue
+        extent=np.ptp(vertices[np.unique(faces[labels==i])],axis=0)
+        if extent.max()<=5e-5:
+            drop|=labels==i;removed.append({'component':i,'extent_mm':(extent*1000).tolist(),
+                'surface_area_mm2':float(areas[i]*1e6),'triangles':int(counts[i])})
+    if drop.any() and not drop.all():
+        working.remove_triangles_by_mask(drop);working.remove_unreferenced_vertices()
+    else:removed=[]
+    if working.is_watertight() and not working.is_self_intersecting():
+        info.update(triangles_after=len(working.triangles),removed_numerical_components=removed)
+        return working,info
+    component_count=len(working.cluster_connected_triangles()[1])
     for tolerance in (1e-6,5e-6,1e-5,2e-5,5e-5):
-        candidate=o3d.geometry.TriangleMesh(mesh)
+        candidate=o3d.geometry.TriangleMesh(working)
         candidate.merge_close_vertices(tolerance)
         candidate.remove_degenerate_triangles();candidate.remove_duplicated_triangles();candidate.remove_unreferenced_vertices()
         if (candidate.is_watertight() and not candidate.is_self_intersecting() and
                 len(candidate.cluster_connected_triangles()[1])==component_count):
             candidate.compute_vertex_normals()
-            info.update(weld_tolerance_m=tolerance,triangles_after=len(candidate.triangles))
+            info.update(weld_tolerance_m=tolerance,triangles_after=len(candidate.triangles),removed_numerical_components=removed)
             return candidate,info
     return mesh,info
 

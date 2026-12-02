@@ -21,7 +21,7 @@ import time
 from transparent3d.geometry import workspace_roi
 from transparent3d.quality import capture_quality
 from transparent3d.scene import read_json, write_json, intrinsics_matrix, load_scene, write_image
-from transparent3d.annotations import AnnotationSession, cached_prediction, predict_session, prediction_index
+from transparent3d.annotations import AnnotationSession, cached_prediction, predict_session, prediction_index,display_prediction
 
 
 class ImageCanvas(QWidget):
@@ -58,6 +58,7 @@ class ImageCanvas(QWidget):
         if self.mask is not None:
             selected = self.mask > 0
             display[selected] = (.55*display[selected]+.45*np.array([20, 220, 250])).astype(np.uint8)
+            cv2.drawContours(display,cv2.findContours(np.uint8(selected),cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0],-1,(0,220,255),1)
         rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
         painter.drawImage(self.image_rect(), image)
@@ -132,18 +133,33 @@ class SegmentationThread(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self,directory,config,device,checkpoint):
+    def __init__(self,directory,config,device,checkpoint,selected_name=None):
         super().__init__(); self.directory = directory; self.config = copy.deepcopy(config)
         self.device = device; self.checkpoint = checkpoint
+        self.selected_name=selected_name
 
     def run(self):
         try:
+            from transparent3d.pose_refinement import prepare_scene_poses
+            pose_file,_=prepare_scene_poses(self.directory,self.directory/'processing/pose_refinement',self.config,self.checkpoint,
+                progress=lambda i,n,phase:self.status.emit(0,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
+                cancelled=self.isInterruptionRequested)
             def progress(index,total,name):
                 self.status.emit(round(100*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
                 self.viewReady.emit(name)
-            report = predict_session(self.directory,self.config,self.checkpoint,self.device,
-                                     progress=progress,cancelled=self.isInterruptionRequested)
+            if self.selected_name is None:
+                report = predict_session(self.directory,self.config,self.checkpoint,self.device,
+                                         progress=progress,cancelled=self.isInterruptionRequested,pose_file=pose_file)
+            else:
+                session=AnnotationSession(self.directory,self.config,self.checkpoint,self.device,
+                    progress=progress,cancelled=self.isInterruptionRequested,pose_file=pose_file)
+                record=next(r for r in session.records if r['stem']==self.selected_name)
+                _,metadata=session.predict(record,force=True);self.viewReady.emit(self.selected_name)
+                report={'predicted':1,'reviewed_preserved':0,'needs_review':int(bool(metadata['needs_review_reasons'])),
+                        'failed':{},'cancelled':False}
             self.completed.emit(report)
+        except torch.cuda.OutOfMemoryError:
+            self.failed.emit('Không đủ VRAM CUDA. Lưu và đóng tác vụ GPU khác rồi chạy lại; ảnh/depth gốc vẫn được giữ.')
         except Exception as exc: self.failed.emit(str(exc))
 
 
@@ -178,21 +194,17 @@ class ReconstructionThread(QThread):
     def run(self):
         try:
             from transparent3d.reconstruction import reconstruct
-            self.status.emit(0, 'Đang phân đoạn từng view bằng mã của dự án...')
+            self.status.emit(0, 'Đang hiệu chỉnh pose nền trước khi phân đoạn...')
             def segmentation_progress(index,total,name):
                 self.status.emit(round(20*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
                 self.viewReady.emit(name)
-            masks = predict_session(self.directory,self.config,self.checkpoint,self.device,
-                                    progress=segmentation_progress,cancelled=self.isInterruptionRequested)
-            if masks['cancelled']: raise InterruptedError('Đã dừng phân đoạn theo yêu cầu.')
             from transparent3d.pose_refinement import prepare_scene_poses
             pose_file,_=prepare_scene_poses(self.directory,self.output/'pose_refinement',self.config,self.checkpoint,
                 progress=lambda i,n,phase:self.status.emit(20,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
                 cancelled=self.isInterruptionRequested)
-            if pose_file and self.config['segmentation'].get('projected_background',False):
-                refined=predict_session(self.directory,self.config,self.checkpoint,self.device,pose_file=pose_file,
-                    progress=lambda i,n,name:self.status.emit(20,f'Phân đoạn với pose đã hiệu chỉnh {i}/{n}'),cancelled=self.isInterruptionRequested)
-                if refined['cancelled']:raise InterruptedError('Đã dừng phân đoạn đa góc.')
+            masks=predict_session(self.directory,self.config,self.checkpoint,self.device,pose_file=pose_file,
+                progress=segmentation_progress,cancelled=self.isInterruptionRequested)
+            if masks['cancelled']:raise InterruptedError('Đã dừng phân đoạn theo yêu cầu.')
             scene = load_scene(self.directory, self.config, checkpoint=self.checkpoint,
                                device=self.device, artifacts=self.output,pose_file=pose_file)
             result = reconstruct(scene, FitConfig.from_dict(self.config['reconstruction']), self.device, self.output,
@@ -200,6 +212,8 @@ class ReconstructionThread(QThread):
                                      'Đang xuất mesh và báo cáo...' if i==total else f'{i}/{total} · IoU huấn luyện {score:.1%}'),
                                  cancelled=self.isInterruptionRequested)
             self.completed.emit(result)
+        except torch.cuda.OutOfMemoryError:
+            self.failed.emit('Không đủ VRAM CUDA. Lưu và đóng tác vụ GPU khác rồi chạy lại; ảnh/depth gốc vẫn được giữ.')
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -309,6 +323,9 @@ class Studio(QMainWindow):
         if active: self.annotation.mode = 'view'
 
     def processing_finished(self):
+        # Finished workers return CPU meshes/reports. Release unused CUDA cache
+        # so the desktop does not keep nearly all laptop VRAM between scans.
+        if not self.processing() and torch.cuda.is_initialized():torch.cuda.empty_cache()
         self.set_processing(False)
         if self.pending_resegment:
             self.pending_resegment=False
@@ -357,9 +374,11 @@ class Studio(QMainWindow):
         if self.frame is None or self.intrinsics is None or self.records or self.pose_mode.currentIndex() != 0: return
         try:
             K = intrinsics_matrix(self.intrinsics); distortion = self.intrinsics.get('coeffs',[0.]*5)
-            pose, report = table_frame(self.frame['depth'],K,self.intrinsics['depth_scale'],pixel,distortion)
+            tracking_depth=self.frame.get('depth_filtered',self.frame['depth'])
+            pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion)
+            report['input_depth_processing']=copy.deepcopy(self.frame.get('depth_filter_metadata',{'method':'raw'}))
             tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
-            tracker.initialise(self.frame['color'],self.frame['depth'],pose)
+            tracker.initialise(self.frame['color'],tracking_depth,pose)
             self.tracker = tracker; self.pose = pose; self.pose_report = report
             self.origin_evidence = {'color':self.frame['color'].copy(), 'depth':self.frame['depth'].copy(),
                                     'T_cam_from_world':pose.tolist(), 'report':report}
@@ -375,7 +394,7 @@ class Studio(QMainWindow):
             overlay = self.frame['color'].copy()
             if self.pose_mode.currentIndex() == 0:
                 if self.tracker is not None:
-                    self.pose, self.pose_report = self.tracker.track(self.frame['color'], self.frame['depth'])
+                    self.pose, self.pose_report = self.tracker.track(self.frame['color'], self.frame.get('depth_filtered',self.frame['depth']))
             elif self.robot_calibration.text() and self.robot_packet.text():
                 self.pose, self.pose_report = read_robot_packet(read_json(self.robot_packet.text()),
                     read_json(self.robot_calibration.text()),self.frame['host_timestamp_unix'])
@@ -472,6 +491,8 @@ class Studio(QMainWindow):
             x, y, w, h = self.box; selected = np.zeros_like(roi); selected[y:y+h, x:x+w] = 255; roi &= selected
         write_image(str(directory/'color'/f'{name}.png'), self.frame['color'])
         write_image(str(directory/'depth_raw'/f'{name}.png'), self.frame['depth'])
+        if 'depth_filtered' in self.frame:
+            write_image(str(directory/'depth_filtered'/f'{name}.png'),self.frame['depth_filtered'])
         write_image(str(directory/'roi'/f'{name}.png'), roi)
         if reference is not None:
             (directory/'background').mkdir(exist_ok=True)
@@ -484,6 +505,8 @@ class Studio(QMainWindow):
                              'pose_quality':copy.deepcopy(self.pose_report),
                              'background_same_view':reference is not None}]
         pending_records[-1]['user_box_xywh']=list(self.box) if self.box else None
+        if 'depth_filter_metadata' in self.frame:
+            pending_records[-1]['depth_processing']=copy.deepcopy(self.frame['depth_filter_metadata'])
         if self.origin_evidence is not None:
             evidence = directory/'initialization'; evidence.mkdir(exist_ok=True)
             write_image(str(evidence/'empty_table_color.png'),self.origin_evidence['color'])
@@ -589,15 +612,14 @@ class Studio(QMainWindow):
                 if mask is None: raise ValueError(f'Không đọc được nhãn {name}.')
                 status = 'Nhãn đã kiểm tra' if labels[name]['source']=='manual' else 'Mask chuẩn tổng hợp'
             elif (directory/'predictions.json').exists():
-                session = AnnotationSession(directory,self.annotation_config(),self.checkpoint.text() or None,self.device.currentText())
-                record = next(r for r in session.records if r['stem']==name)
-                rgb,roi,background = session.inputs(record)
-                cached = cached_prediction(directory,name,session.context(rgb,roi,background))
+                cached = display_prediction(directory,name,image)
                 if cached is not None:
                     mask,metadata = cached
                     issues = metadata.get('needs_review_reasons',[])
-                    method='mạng học của phiên' if metadata.get('data_origin','').startswith('scene_specific') else ('GlassMaskNet' if metadata.get('method')=='own_GlassMaskNet' else 'XLA')
-                    status = f'Mask tự động · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
+                    method=('RGB-D đa góc' if metadata.get('method')=='own_RGBD_multiview_graphcut' else
+                        ('mạng học của phiên' if metadata.get('data_origin','').startswith('scene_specific') else
+                        ('GlassMaskNet' if metadata.get('method')=='own_GlassMaskNet' else 'XLA')))
+                    status = f'Mask đã lưu · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
                 else: status = 'Mask cũ không khớp ảnh/ROI/phương pháp · phân đoạn lại.'
             self.label_name = name; self.label_edited = False; self.annotation.set_image(image,mask)
             self.annotation_status.setText(f'{name} · {status}')
@@ -607,6 +629,15 @@ class Studio(QMainWindow):
         if self.processing(): return
         if not self.label_name: self.message('Chọn một view trong danh sách.'); return
         if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi phân đoạn lại.'); return
+        if self.annotation_config()['segmentation'].get('automatic_rgbd',False) and not self.checkpoint.text():
+            self.pause_capture();self.set_processing(True);self.progress.setValue(0)
+            self.segmentation_worker=SegmentationThread(Path(self.path.text()),self.annotation_config(),
+                self.device.currentText(),None,selected_name=self.label_name)
+            self.segmentation_worker.status.connect(lambda value,text:(self.progress.setValue(value),self.message(text)))
+            self.segmentation_worker.viewReady.connect(self.prediction_ready)
+            self.segmentation_worker.completed.connect(self.segmentation_completed)
+            self.segmentation_worker.failed.connect(self.failed);self.segmentation_worker.finished.connect(self.processing_finished)
+            self.segmentation_worker.start();return
         try:
             self.pause_capture()
             session = AnnotationSession(Path(self.path.text()),self.annotation_config(),self.checkpoint.text() or None,self.device.currentText())

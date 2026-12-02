@@ -10,12 +10,13 @@ from transparent3d.scene import read_json, write_json, write_image, intrinsics_m
 from transparent3d.segmentation import classical_segment, LearnedSegmenter, resolve_mask_checkpoint
 
 
-def mask_context(image, roi, background, options, model_digest=None,background_valid=None):
-    digest = hashlib.sha256(b'transparent3d-prediction-v3')
+def mask_context(image, roi, background, options, model_digest=None,background_valid=None,selection_digest=None):
+    digest = hashlib.sha256(b'transparent3d-prediction-v4')
     for array in (image, roi, background,background_valid):
         if array is None: digest.update(b'none'); continue
         digest.update(str((array.shape,str(array.dtype))).encode()); digest.update(array.tobytes())
     digest.update(json.dumps({'options':options if model_digest is None else {},'model':model_digest},sort_keys=True).encode())
+    if selection_digest:digest.update(selection_digest.encode())
     return digest.hexdigest()
 
 
@@ -37,8 +38,21 @@ def cached_prediction(directory, name, context):
     return mask,dict(entry)
 
 
+def display_prediction(directory,name,image):
+    """Read the last saved overlay without fitting a model in the GUI thread.
+
+    Display only. Reconstruction still validates the complete current context,
+    including every RGB-D view and corrected pose, through cached_prediction.
+    """
+    entry=prediction_index(directory).get(name,{})
+    if entry.get('image_sha256') and entry['image_sha256']!=hashlib.sha256(image.tobytes()).hexdigest():return None
+    if not entry.get('context_sha256'):return None
+    cached=cached_prediction(directory,name,entry['context_sha256'])
+    return cached if cached is not None and cached[0].shape==image.shape[:2] else None
+
+
 class AnnotationSession:
-    def __init__(self,directory,config,checkpoint=None,device='cpu',pose_file=None):
+    def __init__(self,directory,config,checkpoint=None,device='cpu',pose_file=None,progress=None,cancelled=None):
         self.directory = Path(directory); self.config = config; self.device = device
         self.refined_poses=pose_file is not None
         checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
@@ -49,9 +63,25 @@ class AnnotationSession:
         self.model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
         self.predictor = None
         self.plane_reference=None;self.reference_checked=False;self.background_valid=None
+        self.selector=None;self.selector_checked=False;self.selector_error=None
+        self.selection_progress=progress;self.cancelled=cancelled
         names = [r['stem'] for r in self.records]
         if len(names)!=len(set(names)) or any(Path(n).name!=n or n in ('.','..') for n in names):
             raise ValueError('Tên view không hợp lệ hoặc bị trùng.')
+
+    def automatic_selection(self):
+        if self.checkpoint:return None
+        if self.selector_error:raise ValueError(self.selector_error)
+        if not self.selector_checked:
+            from transparent3d.automatic_rgbd import build_selector
+            try:self.selector=build_selector(self.directory,self.records,self.K,self.intrinsics,self.volume,
+                                            self.config,self.device,self.selection_progress,self.cancelled)
+            except (ValueError,RuntimeError) as exc:
+                self.selector_error=str(exc);raise
+            self.selector_checked=True
+            if self.selector is not None:
+                write_json(self.directory/'automatic_selection/report.json',self.selector.report)
+        return self.selector
 
     def inputs(self,record):
         name = record['stem']; image = cv2.imread(str(self.directory/'color'/f'{name}.png'))
@@ -71,7 +101,8 @@ class AnnotationSession:
         background = cv2.imread(str(bg_path)) if bg_path.is_file() else None
         if background is not None and background.shape!=image.shape: raise ValueError(f'Nền không khớp RGB {name}.')
         self.background_valid=None
-        if background is None and self.checkpoint is None and self.config['segmentation'].get('projected_background',False):
+        selector=self.automatic_selection()
+        if selector is None and background is None and self.checkpoint is None and self.config['segmentation'].get('projected_background',False):
             from transparent3d.background import build_background
             if not self.reference_checked:
                 self.plane_reference=build_background(self.directory,self.K,self.intrinsics,self.records,self.config['segmentation']);self.reference_checked=True
@@ -80,7 +111,8 @@ class AnnotationSession:
         return image,roi,background
 
     def context(self,image,roi,background):
-        return mask_context(image,roi,background,self.config['segmentation'],self.model_digest,self.background_valid)
+        return mask_context(image,roi,background,self.config['segmentation'],self.model_digest,self.background_valid,
+                            self.selector.key if self.selector is not None else None)
 
     def predict(self,record,force=False):
         name = record['stem']; image,roi,background = self.inputs(record)
@@ -90,6 +122,10 @@ class AnnotationSession:
         if self.checkpoint:
             if self.predictor is None: self.predictor = LearnedSegmenter(self.checkpoint,self.device)
             mask,provenance = self.predictor.segment(image,roi,background)
+        elif self.selector is not None:
+            if name not in self.selector.masks:raise ValueError('Không dùng pose bị loại để phân đoạn đa góc.')
+            mask=self.selector.masks[name].copy();mask[roi==0]=0
+            provenance=dict(self.selector.metadata[name])
         elif self.background_valid is not None:
             from transparent3d.background import segment_reference
             mask,provenance=segment_reference(image,background,self.background_valid,roi,self.config['segmentation'])
@@ -98,6 +134,7 @@ class AnnotationSession:
             mask,provenance = result.mask,result.provenance
         mask = np.uint8(mask>0)*255
         issues = []
+        issues.extend(provenance.get('rgbd_selection_issues',[]))
         area = int(np.count_nonzero(mask))
         if area<self.config['segmentation'].get('min_area',100): issues.append('Mask quá nhỏ hoặc trống')
         if any(np.any(edge) for edge in (mask[0],mask[-1],mask[:,0],mask[:,-1])): issues.append('Mask chạm mép ảnh')
@@ -109,9 +146,11 @@ class AnnotationSession:
         if boundary_contact>.15: issues.append('Mask bám mép ROI; kiểm tra nền và vị trí vật')
         overlay = image.copy(); inside = mask>0
         overlay[inside] = (.55*overlay[inside]+.45*np.array([20,220,250])).astype(np.uint8)
+        cv2.drawContours(overlay,cv2.findContours(mask,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0],-1,(0,220,255),1)
         metadata = dict(provenance,source='automatic_prediction',human_reviewed=False,
                         path=f'predictions/{name}.png',overlay_path=f'predictions/overlays/{name}.png',
                         context_sha256=context,mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest(),
+                        image_sha256=hashlib.sha256(image.tobytes()).hexdigest(),
                         foreground_pixels=area,roi_boundary_contact=boundary_contact,needs_review_reasons=issues)
         for path,array in ((self.directory/metadata['path'],mask),(self.directory/metadata['overlay_path'],overlay)):
             pending = path.with_name(path.stem+'.pending.png'); write_image(pending,array); pending.replace(path)
@@ -121,7 +160,8 @@ class AnnotationSession:
 
 
 def predict_session(directory,config,checkpoint=None,device='cpu',progress=None,cancelled=None,pose_file=None):
-    session = AnnotationSession(directory,config,checkpoint,device,pose_file)
+    session = AnnotationSession(directory,config,checkpoint,device,pose_file,
+        progress=(lambda i,n,phase:progress(i,n,'RGB-D '+phase)) if progress else None,cancelled=cancelled)
     report = {'predicted':0,'reviewed_preserved':0,'needs_review':0,'failed':{},'cancelled':False}
     total = len(session.records)
     for index,record in enumerate(session.records,1):

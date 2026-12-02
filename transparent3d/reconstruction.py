@@ -23,6 +23,24 @@ def mask_mse(prediction, target, alpha):
     return (prediction-alpha*target).square().mean()
 
 
+def support_field(sdf,positions,center,scale,tolerance_m=.001):
+    """Intersect the learned volume with the measured table half-space.
+
+    Linear tetrahedral interpolation preserves the plane inequality, so the
+    exported surface cannot cross the support plane beyond this tolerance.
+    This is a geometric constraint, not a measured object-accuracy claim.
+    """
+    world_z=positions[:,2]*scale[..., -1] + center[2] if scale.ndim else positions[:,2]*scale+center[2]
+    normalizer=scale.prod().pow(1/3) if scale.ndim else scale
+    return torch.maximum(sdf,-(world_z+tolerance_m)/normalizer)
+
+
+def ceiling_field(sdf,positions,center,scale,ceiling_m):
+    world_z=positions[:,2]*(scale[-1] if scale.ndim else scale)+center[2]
+    normalizer=scale.prod().pow(1/3) if scale.ndim else scale
+    return torch.maximum(sdf,(world_z-ceiling_m)/normalizer)
+
+
 def training_view(view, K, size, device, bounds=None, focus=False):
     full_h, full_w = view.mask.shape
     x0, y0, x1, y1 = 0, 0, full_w, full_h
@@ -74,14 +92,17 @@ def image_iou(vertices, faces, views):
     return float(np.mean(values))
 
 
-def checked_step(model, optimizer, grid):
+def checked_step(model, optimizer, grid,center=None,scale=None,support_floor=True,ceiling_m=None):
     weights = [p.detach().clone() for p in model.parameters()]
     moments = copy.deepcopy(optimizer.state_dict())
     rates = [g['lr'] for g in optimizer.param_groups]
     for retry in range(11):
         optimizer.step()
         with torch.no_grad():
-            sdf, _ = model(grid.points)
+            sdf, delta = model(grid.points)
+            if center is not None:
+                if support_floor:sdf=support_field(sdf,grid.points+delta,center,scale)
+                if ceiling_m is not None:sdf=ceiling_field(sdf,grid.points+delta,center,scale,ceiling_m)
             if bool(torch.isfinite(sdf).all() and (sdf < 0).any() and (sdf > 0).any()):
                 return retry
             for parameter, weight in zip(model.parameters(), weights):
@@ -108,6 +129,11 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     training,heldout=geometry_view_split(scene.views,config.holdout_stride)
     if len(training) < 3:
         raise ValueError('Ít hơn ba hướng camera độc lập, không thể tối ưu đa góc.')
+    rim={'accepted':False,'reason':'disabled'}
+    if config.rgb_rim_constraints:
+        from transparent3d.rim_constraints import observed_rim
+        rim=observed_rim(scene,training)
+    ceiling_m=rim['height_m']+.001 if rim.get('accepted') else None
     from transparent3d.depth_constraints import reliable_depth,surface_depth_loss
     depth_evidence=reliable_depth(scene,training,cancelled=cancelled) if config.depth_weight else None
     center = np.array([0.,0.,scene.height*.5],np.float32)
@@ -162,6 +188,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             views=prepare_views(config.fine_image_size or config.image_size,config.focus_foreground)
         sdf, deformation = model(grid.points)
         deformed = grid.points+deformation
+        if config.support_plane_weight:sdf=support_field(sdf,deformed,center_t,scale_t)
+        if ceiling_m is not None:sdf=ceiling_field(sdf,deformed,center_t,scale_t,ceiling_m)
         surface, faces = grid.surface(deformed, sdf)
         world = surface*scale_t+center_t
         if iteration % 25 == 0 or iteration == config.iterations:
@@ -223,7 +251,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         parameters=list(model.parameters())+([] if pose_model is None else list(pose_model.parameters()))
         if any(p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in parameters):
             raise ValueError('Gradient hình học/pose không hữu hạn. Giảm learning_rate và kiểm tra pose/ROI.')
-        retries += checked_step(model, optimizer, grid)
+        retries += checked_step(model, optimizer, grid,center_t,scale_t,bool(config.support_plane_weight),ceiling_m)
         if fit_poses:pose_optimizer.step()
         if iteration % 25 == 0 or iteration == config.iterations-1:
             history.append({'iteration': iteration, 'alpha': config.alpha(iteration),
@@ -237,6 +265,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             with torch.no_grad():pose_model.offsets.copy_(best_pose_state)
         with torch.no_grad():
             sdf,deformation=model(grid.points);deformed=grid.points+deformation
+            if config.support_plane_weight:sdf=support_field(sdf,deformed,center_t,scale_t)
+            if ceiling_m is not None:sdf=ceiling_field(sdf,deformed,center_t,scale_t,ceiling_m)
     # Intersections in float64 avoid rounding tiny neighbouring mesh edges together.
     precise, triangles = grid.surface(deformed.detach().double(), sdf.detach().double())
     vertices = (precise*scale_t.double()+center_t.double()).cpu().numpy()
@@ -303,6 +333,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                 'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),
                 'frequency_bands':model.frequency_bands,'hidden_width':model.hidden_width,'mesh_grid_resolution':grid_resolution,
                 'mesh_cleanup':mesh_cleanup,
+                'support_plane_clip_m':.001 if config.support_plane_weight else None,
+                'rgb_rim_ceiling_m':ceiling_m,
                 'settings': config.to_dict(), 'pretrained_weights_used': False}, directory/'scene_sdf.pt')
     for filename, rows in (('loss.csv', history), ('iou.csv', iou_history)):
         with (directory/filename).open('w', newline='') as stream:
@@ -316,6 +348,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'volume_estimation':bounds_report,
               'initialization':initialization,
               'surface_evidence':evidence_report,
+              'support_plane_clip_m':.001 if config.support_plane_weight else None,
+              'rgb_rim_constraint':rim,
+              'rgb_rim_ceiling_m':ceiling_m,
               'depth_evidence':depth_evidence.report if depth_evidence is not None else {'status':'disabled'},
               'observability':{'scope':'silhouette_exterior_and_validated_depth_patches' if depth_evidence is not None and len(depth_evidence.view_ids) else 'silhouette_exterior',
                                'hidden_cavities_and_wall_thickness_verified':False,'unseen_real_object_generalization_verified':False},
@@ -354,6 +389,17 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'note': 'Training silhouette IoU is not metric accuracy. Inner cavities and thickness are not observed.'}
     report['quality']=reconstruction_quality(per_view,report['workspace_edge_touched'],report['contains_estimated_poses'],
         report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None)
+    proposed_counts=sorted({int(v.provenance['object_count']) for v in scene.views
+                           if v.provenance.get('method')=='own_RGBD_multiview_graphcut' and 'object_count' in v.provenance})
+    report['automatic_proposal_object_counts']=proposed_counts
+    if len(proposed_counts)==1 and len(objects)!=proposed_counts[0]:
+        report['quality']['status']='needs_review'
+        report['quality']['reasons'].append('Số thành phần mặt khác số vùng vật RGB-D đã chọn; kiểm tra mặt rời và hốc bên trong.')
+    weak_rgbd={v.name:v.provenance['rgbd_selection_issues'] for v in scene.views if v.provenance.get('rgbd_selection_issues')}
+    if len(weak_rgbd)>.1*len(scene.views):
+        report['quality']['status']='needs_review'
+        report['quality']['reasons'].append('Trên 10% góc có bằng chứng RGB-D/biên vật chưa ổn định; bổ sung góc hoặc kiểm tra ROI.')
+        report['quality']['weak_rgbd_views']=weak_rgbd
     if bounds_report.get('search_boundary_touched'):
         report['quality']['status']='needs_review';report['quality']['reasons'].append('Vật chạm biên vùng tìm kiếm ban đầu; cần tăng vùng quét và chụp lại phần thiếu.')
     uncertain=[v.name for v in scene.views if v.provenance.get('ambiguous_interiors')]
@@ -392,6 +438,12 @@ def mesh_from_checkpoint(checkpoint, resolution=None, device_name='cpu'):
     model = ObjectSDF(state['cell_size'],state.get('frequency_bands',2),state.get('hidden_width',96)).to(device); model.load_state_dict(state['state_dict'])
     with torch.no_grad():
         sdf, delta = model(grid.points)
+        if state.get('support_plane_clip_m') is not None:
+            sdf=support_field(sdf,grid.points+delta,torch.as_tensor(state['center_m'],device=device),
+                              torch.as_tensor(state['scale_m'],device=device),state['support_plane_clip_m'])
+        if state.get('rgb_rim_ceiling_m') is not None:
+            sdf=ceiling_field(sdf,grid.points+delta,torch.as_tensor(state['center_m'],device=device),
+                              torch.as_tensor(state['scale_m'],device=device),state['rgb_rim_ceiling_m'])
         vertices, faces = grid.surface((grid.points+delta).double(), sdf.double())
     vertices = vertices.cpu().numpy()*state['scale_m']+np.asarray(state['center_m'])
     mesh,_=clean_surface(make_mesh(vertices, faces.cpu().numpy()))

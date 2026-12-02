@@ -2,11 +2,26 @@
 import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
-from transparent3d.pose_refinement import rigid_alignment,robust_alignment,optimise_graph,initial_graph,optimise_support_graph
+from transparent3d.pose_refinement import rigid_alignment,robust_alignment,optimise_graph,initial_graph,optimise_support_graph,workspace_exclusion
 from transparent3d.geometry import orbit_pose
 
 
 class PoseRefinementTests(unittest.TestCase):
+    def test_pose_foreground_exclusion_uses_geometry_without_labels(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+        from transparent3d.config import load_config
+        from transparent3d.scene import write_json
+        image=np.zeros((240,320,3),np.uint8);K=np.array([[300,0,160],[0,300,120],[0,0,1.]])
+        record={'T_cam_from_world':orbit_pose(0,.5,.3,0).tolist()}
+        with TemporaryDirectory() as folder:
+            root=Path(folder);write_json(root/'labels.json',{'bad':'must never be consulted'})
+            with patch('transparent3d.pose_refinement.read_json',side_effect=AssertionError('No labels needed')):
+                mask=workspace_exclusion(root,record,image,K,load_config())
+            self.assertEqual(mask.shape,image.shape[:2]);self.assertTrue(mask.any())
+            self.assertTrue((mask==0).any())
+
     def test_observed_table_planes_control_height_and_tilt_despite_drifting_edges(self):
         truth=np.array([orbit_pose(a,.5,.3,0) for a in np.linspace(0,1.,8)])
         world=np.linalg.inv(truth);biased=world.copy()

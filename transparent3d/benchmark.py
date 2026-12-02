@@ -96,7 +96,7 @@ def run_benchmark(directory,config,device,iterations=600,grid=32,image_size=160,
     shapes=shape_bank();names=list(shapes) if names is None else names
     if set(names)-set(shapes):raise ValueError('Tên vật không có trong bộ kiểm chứng.')
     options=dict(config['reconstruction']);options.update(iterations=iterations,grid_resolution=grid,image_size=image_size,
-        fine_grid_resolution=0,fine_image_size=0,auto_bounds=True,depth_weight=.05)
+        fine_grid_resolution=0,fine_image_size=0,auto_bounds=True,depth_weight=.05,rgb_rim_constraints=False)
     results={}
     for name in names:
         if progress:progress(name,0,iterations)

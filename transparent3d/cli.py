@@ -26,6 +26,9 @@ def parser():
     segment.add_argument('image', type=Path); segment.add_argument('--background', type=Path)
     segment.add_argument('--roi', nargs=4, type=int, required=True, metavar=('X', 'Y', 'W', 'H'))
     segment.add_argument('--out', type=Path, required=True)
+    automatic=sub.add_parser('auto-segment',help='Tự chọn vật và vẽ viền bằng RGB-D đa góc, không dùng nhãn tay')
+    automatic.add_argument('scene',type=Path);automatic.add_argument('--pose-file',type=Path)
+    automatic.add_argument('--out',type=Path,required=True)
     train = sub.add_parser('train', help='Huấn luyện GlassMaskNet từ trọng số ngẫu nhiên')
     source = train.add_mutually_exclusive_group(required=True)
     source.add_argument('--synthetic', type=int, help='Số ảnh mô phỏng do dự án tự sinh')
@@ -71,14 +74,14 @@ def parser():
     reference.add_argument('--reference', type=Path)
     reference.add_argument('--height-mm', type=float, help='Chiều cao thật theo mm; chỉ kiểm tra extent theo world z, không scale mesh')
     evaluate.add_argument('--out', type=Path, required=True)
-    for command in (doctor, studio, train, adapt, reconstruct, demo, export,benchmark,mask_eval):
+    for command in (doctor, studio, train, adapt, reconstruct, demo, export,benchmark,mask_eval,automatic):
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
         command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
         command.add_argument('--holdout-stride', type=int)
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval):
+    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     return p
 
@@ -96,6 +99,21 @@ def main(argv=None):
         from transparent3d.scene import write_json
         config = load_config(args.config)
         device_name = getattr(args, 'device', None) or config['device']
+        if args.command=='auto-segment':
+            from transparent3d.automatic_rgbd import build_selector,export_selection
+            from transparent3d.scene import read_json,intrinsics_matrix
+            config['segmentation']['automatic_rgbd']=True
+            pose_file=args.pose_file
+            if pose_file is None:
+                from transparent3d.pose_refinement import prepare_scene_poses
+                pose_file,_=prepare_scene_poses(args.scene,args.out/'pose_refinement',config,
+                    progress=lambda i,n,phase:print(f'Pose {phase}: {i}/{n}',flush=True))
+            intr=read_json(args.scene/'intrinsics.json');volume=(read_json(args.scene/'workspace.json')
+                if (args.scene/'workspace.json').exists() else config['workspace'])
+            selector=build_selector(args.scene,read_json(pose_file or args.scene/'frames.json'),intrinsics_matrix(intr),intr,
+                volume,config,device_name,progress=lambda i,n,t:print(f'{t}: {i}/{n}',flush=True))
+            if selector is None:raise ValueError('Cần phiên RGB-D có ít nhất ba pose hợp lệ và depth đã căn chỉnh với RGB.')
+            export_selection(selector,args.out);print(args.out);return 0
         if args.command=='data-sources':
             from transparent3d.public_data import CATALOG
             print(json.dumps(CATALOG,indent=2,ensure_ascii=False));return 0
@@ -195,6 +213,7 @@ def main(argv=None):
             if args.full_frame: options.update(crop_to_volume=False,focus_foreground=False)
             if args.no_envelope: options.update(alpha_start=1., alpha_end=1.)
             if args.no_eikonal: options['eikonal_weight'] = 0.
+            config['reconstruction']=options.copy()  # Shared proposal uses exactly the same held-out split.
             select_device(device_name)
             if args.command == 'demo':
                 from transparent3d.synthetic import create_scene

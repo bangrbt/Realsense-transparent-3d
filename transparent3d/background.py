@@ -174,7 +174,7 @@ def segment_reference(image,reference,valid,roi,options):
     known=(roi>0)&valid
     threshold=float(options.get('difference_threshold',18))
     noise=delta[valid&(roi==0)]
-    if options.get('adaptive_background_threshold',True) and len(noise)>100:
+    if options.get('adaptive_background_threshold',options.get('adaptive_threshold',True)) and len(noise)>100:
         median=float(np.median(noise));mad=float(np.median(abs(noise-median)))
         threshold=float(np.clip(median+3*1.4826*mad,6,30))
     reference_edges=cv2.Canny(cv2.cvtColor(reference,cv2.COLOR_BGR2GRAY),35,110)

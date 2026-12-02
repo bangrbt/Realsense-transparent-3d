@@ -15,6 +15,7 @@ def devices():
 class RealSenseCamera:
     def __init__(self, options):
         self.options = options; self.pipeline = None; self.intrinsics = None
+        self.depth_filters=None
 
     def start(self):
         import pyrealsense2 as rs
@@ -35,6 +36,13 @@ class RealSenseCamera:
                                    coeffs=list(intrinsics.coeffs), distortion_model=str(intrinsics.model).split('.')[-1],
                                    depth_scale=sensor.get_depth_scale(), **preferred)
             self.align = rs.align(rs.stream.color); self.pipeline = pipeline
+            if self.options.get('spatial_depth_filter',True):
+                spatial=rs.spatial_filter()
+                spatial.set_option(rs.option.filter_magnitude,2)
+                spatial.set_option(rs.option.filter_smooth_alpha,.5)
+                spatial.set_option(rs.option.filter_smooth_delta,20)
+                spatial.set_option(rs.option.holes_fill,0)
+                self.depth_filters=(rs.disparity_transform(True),spatial,rs.disparity_transform(False))
             for _ in range(8): pipeline.wait_for_frames(5000)
         except Exception:
             try: pipeline.stop()
@@ -49,11 +57,20 @@ class RealSenseCamera:
         color, depth = frame.get_color_frame(), frame.get_depth_frame()
         if not color or not depth:
             raise RuntimeError('Chưa nhận đủ RGB và depth.')
-        return {'color': np.asanyarray(color.get_data()).copy(),
-                'depth': np.asanyarray(depth.get_data()).copy(),
+        raw=np.asanyarray(depth.get_data()).copy()
+        result={'color': np.asanyarray(color.get_data()).copy(),'depth':raw,
                 'frame_number': int(color.get_frame_number()), 'timestamp_ms': float(color.get_timestamp())}
+        if self.depth_filters:
+            filtered=depth
+            for operation in self.depth_filters:filtered=operation.process(filtered)
+            clean=np.asanyarray(filtered.get_data()).copy();clean[raw==0]=0
+            result.update(depth_filtered=clean,depth_filter_metadata={
+                'method':'RealSense_disparity_spatial_depth','holes_filled':0,'temporal_reuse':False,
+                'raw_depth_preserved':True})
+        return result
 
     def stop(self):
+        self.depth_filters=None
         if self.pipeline is not None:
             pipeline, self.pipeline = self.pipeline, None
             try: pipeline.stop()

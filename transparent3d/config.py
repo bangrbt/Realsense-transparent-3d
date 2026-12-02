@@ -44,6 +44,7 @@ class FitConfig:
     depth_weight: float = 0.
     auto_bounds: bool = False
     hull_initialization_steps: int = 0
+    rgb_rim_constraints: bool = False
 
     def validate(self):
         if not 6 <= self.grid_resolution <= 64 or not 1 <= self.iterations <= 20000:

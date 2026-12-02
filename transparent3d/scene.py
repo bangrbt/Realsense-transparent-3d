@@ -87,6 +87,12 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
     views = []; rejected = {}
     plane_reference=None;reference_checked=False
+    selector=None
+    if masks_dir is None and checkpoint is None and any(
+            r.get('pose_valid') and labels.get(r['stem'],{}).get('source')!='manual' for r in records):
+        from transparent3d.automatic_rgbd import build_selector
+        selector=build_selector(directory,records,K,intrinsics,{'radius_m':radius,'height_m':height},config,device)
+        if selector is not None and artifacts:write_json(Path(artifacts)/'automatic_selection/report.json',selector.report)
     for sequence_index,record in enumerate(records):
         name = record['stem']
         if not record.get('pose_valid', False):
@@ -113,7 +119,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if not background_path.is_file() and pose_source == 'synthetic_ground_truth': background_path = directory/'background.png'
         background = cv2.imread(str(background_path)) if background_path.is_file() else None
         background_valid=None
-        if (background is None and checkpoint is None and masks_dir is None and not (name in labels and labels[name].get('source')=='manual')
+        if (selector is None and background is None and checkpoint is None and masks_dir is None and not (name in labels and labels[name].get('source')=='manual')
                 and config['segmentation'].get('projected_background',False)):
             from transparent3d.background import build_background
             if not reference_checked:
@@ -121,7 +127,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             if plane_reference is not None:background,background_valid=plane_reference.project(image,pose,roi)
         cached = None
         if masks_dir is None and not (name in labels and labels[name].get('source')=='manual'):
-            cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest,background_valid))
+            cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest,background_valid,
+                selector.key if selector is not None else None))
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
             if not path.is_file():
@@ -133,6 +140,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             provenance = dict(labels[name], method='user_reviewed_manual_label')
         elif cached is not None:
             mask,provenance = cached
+        elif selector is not None:
+            mask=selector.masks[name].copy();mask[roi==0]=0
+            provenance=dict(selector.metadata[name],source='automatic_prediction',human_reviewed=False)
         elif predictor is not None:
             mask, provenance = predictor.segment(image, roi, background)
         elif background_valid is not None:

@@ -72,6 +72,19 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(record['source'], 'manual'); self.assertTrue(record['human_reviewed'])
         self.assertFalse(record['pretrained_weights_used']); self.assertTrue((self.root/record['path']).is_file())
 
+    def test_browsing_saved_rgbd_masks_never_builds_a_model_in_the_gui_thread(self):
+        from unittest.mock import patch
+        from test_annotations import annotation_fixture
+        from transparent3d.annotations import predict_session
+        import cv2
+        annotation_fixture(self.root);predict_session(self.root,self.window.config)
+        with patch('transparent3d.automatic_rgbd.build_selector',side_effect=AssertionError('GUI must not fit a selector')):
+            self.window.select_view('0')
+        self.assertIsNotNone(self.window.annotation.mask)
+        self.assertIn('Mask đã lưu',self.window.annotation_status.text())
+        image=cv2.imread(str(self.root/'color/0.png'));image[0,0]=[4,8,12];cv2.imwrite(str(self.root/'color/0.png'),image)
+        self.window.select_view('0');self.assertIsNone(self.window.annotation.mask)
+
     def test_capture_without_fiducials_keeps_estimated_pose_and_same_view_background_only(self):
         import time
         from transparent3d.geometry import orbit_pose
@@ -170,6 +183,21 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(errors);self.assertEqual(len(completed),1)
         self.assertEqual(progress[-1],99)
         self.assertFalse((self.root/'labels.json').exists())
+
+    def test_segmentation_corrects_camera_poses_before_building_shared_masks(self):
+        from unittest.mock import patch
+        from transparent3d.studio import SegmentationThread
+        self.prepare_annotation_session();order=[];pose_file=self.root/'corrected.json'
+        worker=SegmentationThread(self.root,load_config(),'cpu',None)
+        errors=[];done=[];worker.failed.connect(errors.append);worker.completed.connect(done.append)
+        def prepare(*args,**kwargs):
+            order.append('pose');return pose_file,{'accepted':True}
+        def predict(*args,**kwargs):
+            self.assertEqual(order,['pose']);self.assertEqual(kwargs['pose_file'],pose_file)
+            order.append('mask');return {'predicted':0,'reviewed_preserved':0,'needs_review':0,'failed':{},'cancelled':False}
+        with patch('transparent3d.pose_refinement.prepare_scene_poses',side_effect=prepare),patch('transparent3d.studio.predict_session',side_effect=predict):
+            worker.run()
+        self.assertFalse(errors);self.assertEqual(len(done),1);self.assertEqual(order,['pose','mask'])
 
 
     def test_scene_learning_needs_reviewed_targets_and_never_trains_predictions(self):

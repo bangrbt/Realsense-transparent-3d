@@ -5,6 +5,7 @@ camera:
   width: 1280
   height: 720
   fps: 30
+  spatial_depth_filter: true # Lọc disparity/spatial khi đọc; giữ raw, không lấp lỗ hoặc tái dùng frame cũ
 workspace:
   radius_m: 0.15
   height_m: 0.30
@@ -14,14 +15,21 @@ capture:
   interval_s: 0.7
   min_angle_deg: 8
   min_sharpness: 20
-  max_speed_m_s: 0.2
-  max_angular_speed_deg_s: 20
+  max_speed_m_s: 0.1
+  max_angular_speed_deg_s: 10
 pose_refinement:
   enabled: true
+  exclude_workspace: true # Pose nền không phụ thuộc mask vật hoặc nhãn tay; loại toàn thể tích ROI
   feature_count: 2500
   require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
 segmentation:
-  use_scene_model: true # Ưu tiên mạng học từ nhãn đã sửa của chính phiên
+  automatic_rgbd: true # Chọn vật đa góc từ depth, sau đó đặt viền theo RGB; không cần nhãn tay
+  selection_resolution: 80
+  depth_consensus: 0.75
+  silhouette_consensus: 0.7
+  boundary_search_px: 12
+  graphcut_iterations: 5
+  use_scene_model: false # Mặc định dùng RGB-D không cần nhãn; bật tùy chọn GUI để dùng mạng riêng của phiên
   canny_low: 35
   canny_high: 110
   difference_threshold: 18
@@ -61,6 +69,7 @@ reconstruction:
   auto_bounds: true # Chỉ dùng silhouette train để thu hẹp thể tích, không theo lớp vật
   hull_initialization_steps: 300 # Khởi tạo SDF theo visual hull của cảnh, không dùng CAD
   depth_weight: 0.05 # Chỉ depth qua kiểm tra đa góc; bỏ qua nếu không đủ bằng chứng
+  rgb_rim_constraints: true # Chỉ dùng vành tròn trên cùng khi nhiều góc RGB xác nhận; không ép mọi vật thành trụ
 training:
   image_size: 96
   batch_size: 16
