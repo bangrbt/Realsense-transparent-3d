@@ -9,6 +9,7 @@ workspace:
   radius_m: 0.06
   height_m: 0.20
 segmentation:
+  use_scene_model: true # Ưu tiên mạng học từ nhãn đã sửa của chính phiên
   canny_low: 35
   canny_high: 110
   difference_threshold: 18

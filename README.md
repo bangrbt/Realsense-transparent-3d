@@ -104,6 +104,23 @@ Tạo tập dữ liệu thật từ nhãn đã kiểm tra. Chia theo **phiên/v�
 
 Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì hệ thống dùng XLA/nhãn tay. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
 
+## Giảm nền thừa bằng nhãn thật của chính phiên
+
+XLA cổ điển có thể nhận nhầm mạch gạch, bóng và mép đồ đạc thành vật trong suốt. Với cảnh khó, sửa và xác nhận ít nhất **6 ảnh ở nhiều góc**, rồi bấm **Học từ nhãn đã sửa** trong tab phân đoạn. Dự án khởi tạo GlassMaskNet ngẫu nhiên, học từ RGB/nhãn thật của phiên, có tăng cường xoay, đổi sáng, tỷ lệ và các mẫu nền âm tính. Nhãn tự sinh không được dùng làm đích huấn luyện.
+
+Một phần ảnh được giữ riêng khỏi cập nhật trọng số để chọn checkpoint và ngưỡng mask. Model chỉ được đăng ký tự động khi validation đạt IoU ≥0,80, precision ≥0,90 và recall ≥0,85. Đây là validation các góc của **cùng cảnh/vật**, chưa đo khả năng tổng quát sang vật khác. Model chưa đạt hoặc tác vụ bị hủy không thay thế model đang dùng.
+
+Nếu các nhãn huấn luyện đều có một vật liền, không có lỗ xuyên, checkpoint ghi nhận điều đó để loại đốm rời nhỏ và lấp lỗ dự đoán sai. Với nhãn có quai/lỗ hoặc nhiều vật, hệ thống giữ topology và các thành phần. Không áp dụng giả định thân kín cho mọi vật.
+
+Model của phiên được lưu trong `segmentation_model/`, đăng ký qua `segmentation_model.json`. Studio và CLI tự dùng nó khi chưa chỉ định checkpoint khác; có thể bỏ chọn **Dùng mạng đã học của phiên** để đối chiếu XLA. Học xong, GUI tự phân đoạn lại các ảnh chưa xác nhận. Mọi nhãn đã sửa được giữ nguyên.
+
+```bash
+.venv/bin/python project.py learn-scene data/scans/scene_x --device cuda \
+  --steps 800 --image-size 192 --batch-size 8
+```
+
+Ở phiên chai hiện tại, lần học đầu dùng 9 ảnh train và 3 ảnh validation. Sau chọn ngưỡng và xử lý topology theo nhãn, validation IoU khoảng 0,857; precision 0,944; recall 0,909. Các ảnh validation được dùng chọn checkpoint/ngưỡng nên không phải tập test độc lập. Một số góc vẫn có thể mất phần nhựa trong hoặc dính biên nền; kiểm tra mask trước khi kết luận chất lượng hình 3D. Chất lượng pose cầm tay cũng cần kiểm chứng riêng.
+
 ## Tái tạo và kiểm chứng
 
 ```bash
@@ -212,6 +229,7 @@ transparent3d/
   reconstruction.py         Loss, tối ưu CUDA và xuất kết quả
   evaluation.py             Đo mặt theo mm
   annotations.py            Phân đoạn hàng loạt, lưu mask dự đoán và trạng thái kiểm tra
+  scene_training.py         Học và kiểm chứng mạng riêng từ nhãn thật của phiên
   scene.py, synthetic.py    Dữ liệu và thí nghiệm có ground truth
   studio.py, cli.py         GUI và CLI
 scripts/ur3_pose_bridge.py   Đọc pose UR3 qua RTDE

@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QThread, QPointF, QRectF
 from PySide6.QtGui import QImage, QPainter, QColor, QPolygonF, QShortcut, QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QLineEdit, QComboBox, QTabWidget, QListWidget,
-                               QFileDialog, QMessageBox, QSpinBox, QDoubleSpinBox, QProgressBar, QScrollArea)
+                               QFileDialog, QMessageBox, QSpinBox, QDoubleSpinBox, QProgressBar, QScrollArea, QCheckBox)
 
 from transparent3d.config import ROOT, FitConfig
 from transparent3d.camera import RealSenseCamera
@@ -147,6 +147,24 @@ class SegmentationThread(QThread):
         except Exception as exc: self.failed.emit(str(exc))
 
 
+class SceneTrainingThread(QThread):
+    status = Signal(int,str)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self,directory,device):
+        super().__init__();self.directory=directory;self.device=device
+
+    def run(self):
+        try:
+            from transparent3d.scene_training import train_scene_mask
+            report=train_scene_mask(self.directory,self.device,
+                progress=lambda step,total,score:self.status.emit(round(100*step/total),f'Học {step}/{total} · IoU validation {score:.1%}'),
+                cancelled=self.isInterruptionRequested)
+            self.completed.emit(report)
+        except Exception as exc: self.failed.emit(str(exc))
+
+
 class ReconstructionThread(QThread):
     status = Signal(int, str)
     viewReady = Signal(str)
@@ -183,6 +201,7 @@ class Studio(QMainWindow):
         super().__init__(); self.config = copy.deepcopy(config); self.camera = None; self.frame = None
         self.pose = None; self.intrinsics = None; self.records = []; self.background = None; self.worker = None
         self.segmentation_worker = None
+        self.training_worker = None; self.pending_resegment = False
         self.session_directory = None
         self.background_pose = None
         self.box = None; self.label_name = None; self.label_edited = False
@@ -236,6 +255,11 @@ class Studio(QMainWindow):
         batch_row.addWidget(self.batch_button)
         self.annotation_status = QLabel('Chọn ảnh hoặc phân đoạn toàn bộ phiên.'); self.annotation_status.setWordWrap(True)
         batch_row.addWidget(self.annotation_status,1)
+        training_row=QHBoxLayout();right.addLayout(training_row)
+        self.scene_model=QCheckBox('Dùng mạng đã học của phiên');self.scene_model.setChecked(config['segmentation'].get('use_scene_model',True))
+        training_row.addWidget(self.scene_model)
+        self.learn_button=QPushButton('Học từ nhãn đã sửa');self.learn_button.clicked.connect(self.train_from_labels)
+        training_row.addWidget(self.learn_button)
         tools = QHBoxLayout(); right.addLayout(tools)
         self.edit_buttons = []
         for title, mode in [('Xem', 'view'), ('Tô vật', 'fg'), ('Xóa nền', 'bg')]:
@@ -256,7 +280,7 @@ class Studio(QMainWindow):
         self.info.setText(text)
 
     def processing(self):
-        return any(worker is not None and worker.isRunning() for worker in (self.worker,self.segmentation_worker))
+        return any(worker is not None and worker.isRunning() for worker in (self.worker,self.segmentation_worker,self.training_worker))
 
     def pause_capture(self):
         self.timer.stop()
@@ -265,7 +289,7 @@ class Studio(QMainWindow):
         self.statusBar().showMessage('Xử lý phiên ảnh đã lưu · camera đã dừng')
 
     def set_processing(self,active):
-        for button in (self.run_button,self.batch_button,self.segment_button,self.save_button,*self.edit_buttons):
+        for button in (self.run_button,self.batch_button,self.segment_button,self.save_button,self.learn_button,self.scene_model,*self.edit_buttons):
             button.setEnabled(not active)
         self.annotation.setEnabled(not active)
         self.checkpoint.setEnabled(not active); self.device.setEnabled(not active)
@@ -273,10 +297,14 @@ class Studio(QMainWindow):
 
     def processing_finished(self):
         self.set_processing(False)
+        if self.pending_resegment:
+            self.pending_resegment=False
+            QTimer.singleShot(0,self.segment_all)
 
     def annotation_config(self):
         config = copy.deepcopy(self.config)
         config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
+        config['segmentation']['use_scene_model']=self.scene_model.isChecked()
         return config
 
     def connect_camera(self):
@@ -512,7 +540,8 @@ class Studio(QMainWindow):
                 if cached is not None:
                     mask,metadata = cached
                     issues = metadata.get('needs_review_reasons',[])
-                    status = 'Mask tự động · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
+                    method='mạng học của phiên' if metadata.get('data_origin','').startswith('scene_specific') else ('GlassMaskNet' if metadata.get('method')=='own_GlassMaskNet' else 'XLA')
+                    status = f'Mask tự động · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
                 else: status = 'Mask cũ không khớp ảnh/ROI/phương pháp · phân đoạn lại.'
             self.label_name = name; self.label_edited = False; self.annotation.set_image(image,mask)
             self.annotation_status.setText(f'{name} · {status}')
@@ -558,6 +587,28 @@ class Studio(QMainWindow):
                      f"giữ {report['reviewed_preserved']} nhãn đã kiểm tra, {report['needs_review']} mask có cảnh báo, {len(report['failed'])} ảnh lỗi. "
                      'Có thể bấm Tái tạo; nhãn dự đoán không được tính là nhãn đã kiểm tra.')
 
+    def train_from_labels(self):
+        if self.processing(): return
+        if self.label_edited: self.message('Lưu nhãn đang sửa trước khi huấn luyện.');return
+        labels_path=Path(self.path.text())/'labels.json'
+        labels=read_json(labels_path) if labels_path.is_file() else {}
+        count=sum(v.get('source')=='manual' and v.get('human_reviewed') is True for v in labels.values())
+        if count<6: self.message(f'Cần ít nhất 6 nhãn đã sửa và kiểm tra; hiện có {count}.');return
+        self.pause_capture();self.set_processing(True);self.progress.setValue(0)
+        self.training_worker=SceneTrainingThread(Path(self.path.text()),self.device.currentText())
+        self.training_worker.status.connect(lambda value,text:(self.progress.setValue(value),self.message(text)))
+        self.training_worker.completed.connect(self.scene_training_completed)
+        self.training_worker.failed.connect(self.failed)
+        self.training_worker.finished.connect(self.processing_finished)
+        self.training_worker.start()
+
+    def scene_training_completed(self,report):
+        if report['registered']:
+            self.scene_model.setChecked(True);self.checkpoint.clear();self.pending_resegment=True
+            self.message(f"Đã học model của phiên · validation IoU {report['validation_iou']:.1%}. Đang phân đoạn lại các ảnh chưa xác nhận.")
+        else:
+            self.message(f"Model mới chưa đạt kiểm tra (IoU {report['validation_iou']:.1%}); chưa thay model đang dùng. Cần thêm nhãn đúng ở nhiều góc.")
+
     def save_label(self):
         if self.processing(): return
         if not self.label_name or self.annotation.mask is None or not self.annotation.mask.any():
@@ -584,7 +635,7 @@ class Studio(QMainWindow):
         if len(self.records) < 3:
             self.message('Cần ít nhất 3 view có pose khác nhau. Quét đủ vòng cho kết quả đáng tin cậy hơn.'); return
         self.pause_capture()
-        config = copy.deepcopy(self.config); config['reconstruction']['iterations'] = self.steps.value()
+        config = self.annotation_config(); config['reconstruction']['iterations'] = self.steps.value()
         config['allow_estimated_poses'] = self.pose_mode.currentIndex() == 0
         config['workspace'].update(radius_m=self.radius.value()/100, height_m=self.height.value()/100)
         output = Path(self.path.text())/'reconstruction'
@@ -602,12 +653,12 @@ class Studio(QMainWindow):
 
     def failed(self,text): self.message(text)
     def cancel(self):
-        for worker in (self.worker,self.segmentation_worker):
+        for worker in (self.worker,self.segmentation_worker,self.training_worker):
             if worker is not None and worker.isRunning(): worker.requestInterruption()
 
     def closeEvent(self,event):
         self.cancel()
-        for worker in (self.worker,self.segmentation_worker):
+        for worker in (self.worker,self.segmentation_worker,self.training_worker):
             if worker is not None and worker.isRunning() and not worker.wait(2500):
                 self.message('Đang dừng xử lý...'); event.ignore(); return
         self.timer.stop()

@@ -7,11 +7,11 @@ import numpy as np
 
 from transparent3d.geometry import workspace_roi
 from transparent3d.scene import read_json, write_json, write_image, intrinsics_matrix
-from transparent3d.segmentation import classical_segment, LearnedSegmenter
+from transparent3d.segmentation import classical_segment, LearnedSegmenter, resolve_mask_checkpoint
 
 
 def mask_context(image, roi, background, options, model_digest=None):
-    digest = hashlib.sha256(b'transparent3d-prediction-v1')
+    digest = hashlib.sha256(b'transparent3d-prediction-v2')
     for array in (image, roi, background):
         if array is None: digest.update(b'none'); continue
         digest.update(str((array.shape,str(array.dtype))).encode()); digest.update(array.tobytes())
@@ -40,6 +40,7 @@ def cached_prediction(directory, name, context):
 class AnnotationSession:
     def __init__(self,directory,config,checkpoint=None,device='cpu'):
         self.directory = Path(directory); self.config = config; self.device = device
+        checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
         self.records = read_json(self.directory/'frames.json')
         self.intrinsics = read_json(self.directory/'intrinsics.json'); self.K = intrinsics_matrix(self.intrinsics)
         self.volume = read_json(self.directory/'workspace.json') if (self.directory/'workspace.json').is_file() else config['workspace']
@@ -87,12 +88,15 @@ class AnnotationSession:
         if area<self.config['segmentation'].get('min_area',100): issues.append('Mask quá nhỏ hoặc trống')
         if any(np.any(edge) for edge in (mask[0],mask[-1],mask[:,0],mask[:,-1])): issues.append('Mask chạm mép ảnh')
         if area>.95*max(1,np.count_nonzero(roi)): issues.append('Mask phủ gần hết ROI')
+        edge=(mask>0)&(cv2.erode(mask,np.ones((3,3),np.uint8))==0)
+        boundary_contact=float(np.count_nonzero(edge&(cv2.distanceTransform(roi,cv2.DIST_L2,5)<=2))/max(1,np.count_nonzero(edge)))
+        if boundary_contact>.15: issues.append('Mask bám mép ROI; kiểm tra nền và vị trí vật')
         overlay = image.copy(); inside = mask>0
         overlay[inside] = (.55*overlay[inside]+.45*np.array([20,220,250])).astype(np.uint8)
         metadata = dict(provenance,source='automatic_prediction',human_reviewed=False,
                         path=f'predictions/{name}.png',overlay_path=f'predictions/overlays/{name}.png',
                         context_sha256=context,mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest(),
-                        foreground_pixels=area,needs_review_reasons=issues)
+                        foreground_pixels=area,roi_boundary_contact=boundary_contact,needs_review_reasons=issues)
         for path,array in ((self.directory/metadata['path'],mask),(self.directory/metadata['overlay_path'],overlay)):
             pending = path.with_name(path.stem+'.pending.png'); write_image(pending,array); pending.replace(path)
         predictions = prediction_index(self.directory)

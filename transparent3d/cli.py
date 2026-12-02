@@ -32,6 +32,9 @@ def parser():
     source.add_argument('--dataset', type=Path, help='color/, labels.json, split.json do nhóm tạo')
     train.add_argument('--out', type=Path, default=ROOT/'models/glassmask.pt')
     train.add_argument('--epochs', type=int); train.add_argument('--batch-size', type=int)
+    adapt=sub.add_parser('learn-scene',help='Học model riêng từ ≥6 nhãn đã kiểm tra trong một phiên')
+    adapt.add_argument('scene',type=Path);adapt.add_argument('--steps',type=int,default=800)
+    adapt.add_argument('--image-size',type=int,default=192);adapt.add_argument('--batch-size',type=int,default=8)
     dataset = sub.add_parser('dataset', help='Gộp các phiên gán nhãn, chia train/validation theo phiên tường minh')
     dataset.add_argument('--train-scenes', nargs='+', type=Path, required=True)
     dataset.add_argument('--validation-scenes', nargs='+', type=Path, required=True)
@@ -49,14 +52,14 @@ def parser():
     evaluate = sub.add_parser('evaluate', help='Đánh giá bề mặt với mẫu chuẩn độc lập theo mm')
     evaluate.add_argument('--mesh', type=Path, required=True); evaluate.add_argument('--reference', type=Path, required=True)
     evaluate.add_argument('--out', type=Path, required=True)
-    for command in (doctor, studio, train, reconstruct, demo, export):
+    for command in (doctor, studio, train, adapt, reconstruct, demo, export):
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
         command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
         command.add_argument('--holdout-stride', type=int)
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, hand_eye, studio, segment, train, dataset, reconstruct, demo, export, evaluate):
+    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     return p
 
@@ -130,6 +133,11 @@ def main(argv=None):
             report = train_mask_model(args.out, options, device_name, args.synthetic, args.dataset,
                                       progress=lambda epoch, total, score: print(f'Epoch {epoch}/{total} · validation IoU {score:.3f}', flush=True))
             print(json.dumps(report, indent=2)); return 0
+        if args.command == 'learn-scene':
+            from transparent3d.scene_training import train_scene_mask
+            result=train_scene_mask(args.scene,device_name,args.steps,args.image_size,args.batch_size,
+                progress=lambda step,total,score:print(f'{step}/{total} · validation IoU {score:.3f}',flush=True))
+            print(json.dumps({k:v for k,v in result.items() if k not in ('history','sources')},indent=2));return 0
         if args.command == 'dataset':
             from transparent3d.training import build_training_dataset
             print(json.dumps(build_training_dataset(args.train_scenes, args.validation_scenes, args.out), indent=2)); return 0

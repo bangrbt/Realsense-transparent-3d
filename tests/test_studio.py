@@ -158,5 +158,12 @@ class StudioTests(unittest.TestCase):
         self.assertFalse((self.root/'labels.json').exists())
 
 
+    def test_scene_learning_needs_reviewed_targets_and_never_trains_predictions(self):
+        self.prepare_annotation_session();self.window.train_from_labels()
+        self.assertIsNone(self.window.training_worker)
+        self.assertIn('6 nhãn',self.window.info.text())
+        self.assertTrue(self.window.run_button.isEnabled())
+
+
 
 if __name__ == '__main__': unittest.main()

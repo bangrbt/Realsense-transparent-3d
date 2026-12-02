@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from transparent3d.geometry import validate_pose, workspace_roi
-from transparent3d.segmentation import classical_segment, LearnedSegmenter
+from transparent3d.segmentation import classical_segment, LearnedSegmenter, resolve_mask_checkpoint
 
 
 @dataclass
@@ -61,6 +61,7 @@ def write_image(path, image):
 def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None):
     from transparent3d.annotations import cached_prediction, mask_context
     directory = Path(directory)
+    checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
     intrinsics = read_json(directory/'intrinsics.json')
     K = intrinsics_matrix(intrinsics)
     records = read_json(directory/'frames.json')

@@ -1,8 +1,37 @@
 """Inspectible image processing and optional use of our own trained image model."""
 from dataclasses import dataclass
 from pathlib import Path
+import hashlib
+import json
 import cv2
 import numpy as np
+
+
+def resolve_mask_checkpoint(directory,checkpoint,options):
+    if checkpoint: return str(checkpoint)
+    if not options.get('use_scene_model',True): return None
+    directory=Path(directory);manifest=directory/'segmentation_model.json'
+    if not manifest.is_file(): return None
+    data=json.loads(manifest.read_text(encoding='utf-8'))
+    if data.get('format')!='transparent3d-scene-mask-v1': raise ValueError('Sai định dạng model phân đoạn của phiên.')
+    path=directory/data['checkpoint']
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=data.get('sha256'):
+        raise ValueError('Model của phiên bị thiếu hoặc đã đổi. Huấn luyện lại hoặc bỏ chọn dùng mạng của phiên.')
+    return str(path)
+
+
+def clean_scene_mask(mask,topology_prior='preserve_all'):
+    """Only a scene taught with single, hole-free masks gets this cleanup."""
+    mask=np.uint8(mask>0)*255
+    if topology_prior!='single_solid' or not mask.any(): return mask
+    count,labels,stats,_=cv2.connectedComponentsWithStats(mask,8)
+    largest=int(stats[1:,cv2.CC_STAT_AREA].max())
+    retained=np.zeros_like(mask)
+    for index in range(1,count):
+        if stats[index,cv2.CC_STAT_AREA]>=max(6,.005*largest): retained[labels==index]=255
+    padded=cv2.copyMakeBorder(retained,1,1,1,1,cv2.BORDER_CONSTANT,value=0)
+    flood=padded.copy();cv2.floodFill(flood,None,(0,0),255)
+    return retained|cv2.bitwise_not(flood)[1:-1,1:-1]
 
 
 @dataclass
@@ -123,6 +152,10 @@ class LearnedSegmenter:
         self.model.eval()
         self.size = state['image_size']
         self.checkpoint = str(checkpoint)
+        self.data_origin = state.get('data_origin','unknown')
+        self.topology_prior=state.get('topology_prior','preserve_all')
+        self.probability_threshold=float(state.get('probability_threshold',.5))
+        if not 0<self.probability_threshold<1: raise ValueError('Ngưỡng model không hợp lệ.')
 
     def segment(self, bgr, roi, background=None):
         import torch
@@ -136,7 +169,11 @@ class LearnedSegmenter:
             prediction = self.model(values).sigmoid()[0,0].cpu().numpy()
         probability = np.zeros(bgr.shape[:2],np.float32)
         probability[y0:y1,x0:x1] = cv2.resize(prediction,(x1-x0,y1-y0))
-        mask = np.uint8((probability>=.5)&(roi>0))*255
+        mask = np.uint8((probability>=self.probability_threshold)&(roi>0))*255
+        mask=clean_scene_mask(mask,self.topology_prior)
         return mask, {'method':'own_GlassMaskNet','checkpoint':self.checkpoint,
+                      'data_origin':self.data_origin,
+                      'probability_threshold':self.probability_threshold,
+                      'topology_prior':self.topology_prior,
                       'pretrained_weights_used':False,'background_supplied':background is not None,
                       'input_crop_xywh':[x0,y0,x1-x0,y1-y0]}
