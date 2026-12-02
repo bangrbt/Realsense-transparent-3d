@@ -59,6 +59,7 @@ def write_image(path, image):
 
 
 def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None):
+    from transparent3d.annotations import cached_prediction, mask_context
     directory = Path(directory)
     intrinsics = read_json(directory/'intrinsics.json')
     K = intrinsics_matrix(intrinsics)
@@ -79,6 +80,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     if min(radius, height) <= 0:
         raise ValueError('Kích thước vùng quét phải dương.')
     predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
+    model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
     views = []; rejected = {}
     for record in records:
         name = record['stem']
@@ -104,6 +106,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         background_path = directory/'background'/f'{name}.png'
         if not background_path.is_file() and pose_source == 'synthetic_ground_truth': background_path = directory/'background.png'
         background = cv2.imread(str(background_path)) if background_path.is_file() else None
+        cached = None
+        if masks_dir is None and not (name in labels and labels[name].get('source')=='manual'):
+            cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest))
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
             if not path.is_file():
@@ -113,6 +118,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         elif name in labels and labels[name].get('source') == 'manual':
             mask = cv2.imread(str(directory/labels[name]['path']), 0)
             provenance = dict(labels[name], method='user_reviewed_manual_label')
+        elif cached is not None:
+            mask,provenance = cached
         elif predictor is not None:
             mask, provenance = predictor.segment(image, roi, background)
         else:

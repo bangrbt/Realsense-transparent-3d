@@ -104,5 +104,59 @@ class StudioTests(unittest.TestCase):
         self.assertIsNone(self.window.pose)
         self.assertEqual(self.window.records,[])
 
+    def wait_for_segmentation(self):
+        import time
+        deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            QTest.qWait(10)
+            if not self.window.segmentation_worker.isRunning() and self.window.batch_button.isEnabled(): return
+        self.fail('Segmentation worker did not finish and restore controls')
+
+    def prepare_annotation_session(self):
+        from test_annotations import annotation_fixture
+        self.window.records=annotation_fixture(self.root)
+        self.window.intrinsics=read_json(self.root/'intrinsics.json')
+        self.window.frames.addItems([r['stem'] for r in self.window.records]);self.window.frames.setCurrentRow(1)
+        self.window.device.setCurrentText('cpu')
+
+    def test_batch_worker_displays_persisted_masks_and_restores_controls(self):
+        self.prepare_annotation_session()
+        self.window.segment_all();self.assertFalse(self.window.run_button.isEnabled())
+        self.wait_for_segmentation()
+        self.assertTrue(self.window.run_button.isEnabled());self.assertTrue(self.window.save_button.isEnabled())
+        self.assertIsNotNone(self.window.annotation.mask);self.assertTrue(self.window.annotation.mask.any())
+        self.assertIn('chưa kiểm tra',self.window.annotation_status.text())
+        self.assertFalse((self.root/'labels.json').exists())
+        self.window.save_label()
+        self.assertTrue(read_json(self.root/'labels.json')['1']['human_reviewed'])
+        self.window.select_view('2');self.assertIsNotNone(self.window.annotation.mask)
+
+    def test_failed_segmentation_restores_buttons_without_claiming_labels(self):
+        self.prepare_annotation_session();self.window.checkpoint.setText(str(self.root/'missing.pt'))
+        self.window.segment_all();self.wait_for_segmentation()
+        self.assertTrue(self.window.run_button.isEnabled());self.assertTrue(self.window.batch_button.isEnabled())
+        self.assertIn('missing.pt',self.window.info.text())
+        self.assertFalse((self.root/'labels.json').exists())
+
+
+    def test_direct_reconstruction_persists_masks_before_optimizing(self):
+        from unittest.mock import patch
+        from transparent3d.studio import ReconstructionThread
+        self.prepare_annotation_session()
+        worker=ReconstructionThread(self.root,load_config(),'cpu',self.root/'result',None)
+        completed=[];errors=[];progress=[]
+        worker.completed.connect(completed.append);worker.failed.connect(errors.append)
+        worker.status.connect(lambda value,text:progress.append(value))
+        def fit(scene,config,device,directory,progress,cancelled):
+            self.assertTrue((self.root/'predictions.json').exists())
+            self.assertTrue(all(v.provenance['source']=='automatic_prediction' for v in scene.views))
+            progress(1,1,.9)
+            return object(),{'done':True}
+        with patch('transparent3d.reconstruction.reconstruct',side_effect=fit): worker.run()
+        self.assertFalse(errors);self.assertEqual(len(completed),1)
+        self.assertEqual(progress[-1],99)
+        self.assertFalse((self.root/'labels.json').exists())
+
+
 
 if __name__ == '__main__': unittest.main()

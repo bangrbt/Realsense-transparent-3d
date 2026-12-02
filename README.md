@@ -66,8 +66,10 @@ cd /home/anhbang/XLA_ML
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
 3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Khi đủ pose, nhấn Space để lưu góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
 4. Thu khoảng 50 góc, chia ít nhất hai độ cao và có ảnh từ phía trên. Mỗi góc nên khác rõ ràng, khoảng 10–15°. Thường xuyên quay lại vùng nhìn ban đầu để tái định vị vào anchor. Nếu mất dấu, quay camera về góc trước, không xoay vật để thay thế.
-5. Tab phân đoạn: chọn từng ảnh → **Tách bằng XLA** → tô vật/xóa nền → **Lưu nhãn đã kiểm tra**. Kiểm tra riêng miệng ly, quai, thân mỏng và vùng hai vật che nhau. Nhãn đã kiểm tra được ưu tiên khi tái tạo.
+5. Tab **Phân đoạn và gán nhãn**: bấm **Tự phân đoạn toàn bộ ảnh** để xử lý cả phiên ở luồng nền. Chọn ảnh để xem mask phủ màu: vàng là dự đoán chưa kiểm tra, xanh là nhãn đã kiểm tra, đỏ là mask có cảnh báo. Có thể tái tạo ngay; chỉ dùng **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** cho những mask cần sửa. Các nhãn đã kiểm tra được giữ nguyên khi chạy lại batch và được ưu tiên khi tái tạo.
 6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
+
+Mask tự động được lưu ở `predictions/`, ảnh phủ màu ở `predictions/overlays/`, thông tin nguồn ở `predictions.json`. Chúng không được tự đánh dấu đã kiểm tra hoặc đưa vào tập nhãn huấn luyện. Bấm thẳng **Tái tạo** cũng tự thực hiện bước phân đoạn và lưu mask trước khi tối ưu. Tái tạo dùng lại mask khi RGB, ROI, nền và phương pháp/trọng số vẫn khớp; thay đầu vào sẽ làm cache hết hiệu lực. Khi phân đoạn hoặc tái tạo, Studio dừng camera để thông báo mất tracking không che tiến trình.
 
 **Chụp nền trống** chỉ hữu ích khi ảnh nền và ảnh có vật ở cùng góc, cùng vị trí camera. Nền không được dùng lại cho các góc khác. Có thể bỏ bước này và phân đoạn/kiểm tra nhãn thủ công; tránh nhấc vật rồi đặt lệch vị trí giữa các ảnh.
 
@@ -209,6 +211,7 @@ transparent3d/
   rendering.py              Renderer PyTorch tự viết
   reconstruction.py         Loss, tối ưu CUDA và xuất kết quả
   evaluation.py             Đo mặt theo mm
+  annotations.py            Phân đoạn hàng loạt, lưu mask dự đoán và trạng thái kiểm tra
   scene.py, synthetic.py    Dữ liệu và thí nghiệm có ground truth
   studio.py, cli.py         GUI và CLI
 scripts/ur3_pose_bridge.py   Đọc pose UR3 qua RTDE

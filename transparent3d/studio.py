@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch  # Before Qt on this environment.
 from PySide6.QtCore import Qt, QTimer, Signal, QThread, QPointF, QRectF
-from PySide6.QtGui import QImage, QPainter, QColor, QPolygonF, QShortcut, QKeySequence
+from PySide6.QtGui import QImage, QPainter, QColor, QPolygonF, QShortcut, QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QLineEdit, QComboBox, QTabWidget, QListWidget,
                                QFileDialog, QMessageBox, QSpinBox, QDoubleSpinBox, QProgressBar, QScrollArea)
@@ -21,7 +21,7 @@ import time
 from transparent3d.geometry import workspace_roi
 from transparent3d.quality import capture_quality
 from transparent3d.scene import read_json, write_json, intrinsics_matrix, load_scene, write_image
-from transparent3d.segmentation import classical_segment, LearnedSegmenter
+from transparent3d.annotations import AnnotationSession, cached_prediction, predict_session, prediction_index
 
 
 class ImageCanvas(QWidget):
@@ -126,8 +126,30 @@ class MeshCanvas(QWidget):
             self.angle += (event.position().x()-self.anchor)*.01; self.anchor = event.position().x(); self.update()
 
 
+class SegmentationThread(QThread):
+    status = Signal(int, str)
+    viewReady = Signal(str)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self,directory,config,device,checkpoint):
+        super().__init__(); self.directory = directory; self.config = copy.deepcopy(config)
+        self.device = device; self.checkpoint = checkpoint
+
+    def run(self):
+        try:
+            def progress(index,total,name):
+                self.status.emit(round(100*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
+                self.viewReady.emit(name)
+            report = predict_session(self.directory,self.config,self.checkpoint,self.device,
+                                     progress=progress,cancelled=self.isInterruptionRequested)
+            self.completed.emit(report)
+        except Exception as exc: self.failed.emit(str(exc))
+
+
 class ReconstructionThread(QThread):
     status = Signal(int, str)
+    viewReady = Signal(str)
     completed = Signal(object)
     failed = Signal(str)
 
@@ -139,10 +161,17 @@ class ReconstructionThread(QThread):
         try:
             from transparent3d.reconstruction import reconstruct
             self.status.emit(0, 'Đang phân đoạn từng view bằng mã của dự án...')
+            def segmentation_progress(index,total,name):
+                self.status.emit(round(20*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
+                self.viewReady.emit(name)
+            masks = predict_session(self.directory,self.config,self.checkpoint,self.device,
+                                    progress=segmentation_progress,cancelled=self.isInterruptionRequested)
+            if masks['cancelled']: raise InterruptedError('Đã dừng phân đoạn theo yêu cầu.')
             scene = load_scene(self.directory, self.config, checkpoint=self.checkpoint,
                                device=self.device, artifacts=self.output)
             result = reconstruct(scene, FitConfig.from_dict(self.config['reconstruction']), self.device, self.output,
-                                 progress=lambda i, total, score: self.status.emit(round(100*i/total), f'{i}/{total} · IoU huấn luyện {score:.1%}'),
+                                 progress=lambda i, total, score: self.status.emit(20+round(79*i/total),
+                                     'Đang xuất mesh và báo cáo...' if i==total else f'{i}/{total} · IoU huấn luyện {score:.1%}'),
                                  cancelled=self.isInterruptionRequested)
             self.completed.emit(result)
         except Exception as exc:
@@ -153,6 +182,7 @@ class Studio(QMainWindow):
     def __init__(self, config):
         super().__init__(); self.config = copy.deepcopy(config); self.camera = None; self.frame = None
         self.pose = None; self.intrinsics = None; self.records = []; self.background = None; self.worker = None
+        self.segmentation_worker = None
         self.session_directory = None
         self.background_pose = None
         self.box = None; self.label_name = None; self.label_edited = False
@@ -190,7 +220,7 @@ class Studio(QMainWindow):
         self.steps = QSpinBox(); self.steps.setRange(1, 20000); self.steps.setValue(config['reconstruction']['iterations'])
         controls.addWidget(QLabel('Số bước tối ưu ObjectSDF')); controls.addWidget(self.steps)
         self.run_button = self.button(controls, 'Tái tạo từ các view đã chụp', self.run_reconstruction)
-        self.button(controls, 'Dừng tối ưu', self.cancel)
+        self.button(controls, 'Dừng xử lý', self.cancel)
         self.progress = QProgressBar(); controls.addWidget(self.progress)
         self.info = QLabel('Giữ vật và nền cố định; di chuyển D455 quanh vật. Chọn tâm bàn trống trước, rồi đặt vật. Pose cầm tay là ước lượng.')
         self.info.setWordWrap(True); controls.addWidget(self.info); controls.addStretch()
@@ -201,11 +231,18 @@ class Studio(QMainWindow):
         tab = QWidget(); row = QHBoxLayout(tab); self.frames = QListWidget(); self.frames.setMaximumWidth(140)
         self.frames.currentTextChanged.connect(self.select_view); row.addWidget(self.frames)
         right = QVBoxLayout(); row.addLayout(right, 1); self.annotation = ImageCanvas(); right.addWidget(self.annotation, 1)
+        batch_row = QHBoxLayout(); right.addLayout(batch_row)
+        self.batch_button = QPushButton('Tự phân đoạn toàn bộ ảnh'); self.batch_button.clicked.connect(self.segment_all)
+        batch_row.addWidget(self.batch_button)
+        self.annotation_status = QLabel('Chọn ảnh hoặc phân đoạn toàn bộ phiên.'); self.annotation_status.setWordWrap(True)
+        batch_row.addWidget(self.annotation_status,1)
         tools = QHBoxLayout(); right.addLayout(tools)
+        self.edit_buttons = []
         for title, mode in [('Xem', 'view'), ('Tô vật', 'fg'), ('Xóa nền', 'bg')]:
             button = QPushButton(title); button.clicked.connect(lambda checked=False, m=mode: setattr(self.annotation, 'mode', m)); tools.addWidget(button)
-        button = QPushButton('Tách bằng XLA'); button.clicked.connect(self.segment_selected); tools.addWidget(button)
-        button = QPushButton('Lưu nhãn đã kiểm tra'); button.clicked.connect(self.save_label); tools.addWidget(button)
+            self.edit_buttons.append(button)
+        self.segment_button = QPushButton('Phân đoạn ảnh này'); self.segment_button.clicked.connect(self.segment_selected); tools.addWidget(self.segment_button)
+        self.save_button = QPushButton('Lưu nhãn đã kiểm tra'); self.save_button.clicked.connect(self.save_label); tools.addWidget(self.save_button)
         self.annotation.edited.connect(lambda: setattr(self, 'label_edited', True))
         self.tabs.addTab(tab, '2 · Phân đoạn và gán nhãn')
         self.mesh_view = MeshCanvas(); self.tabs.addTab(self.mesh_view, '3 · Mô hình 3D tự học')
@@ -218,7 +255,32 @@ class Studio(QMainWindow):
     def message(self, text):
         self.info.setText(text)
 
+    def processing(self):
+        return any(worker is not None and worker.isRunning() for worker in (self.worker,self.segmentation_worker))
+
+    def pause_capture(self):
+        self.timer.stop()
+        if self.camera is not None: self.camera.stop(); self.camera = None
+        self.frame = None; self.pose = None
+        self.statusBar().showMessage('Xử lý phiên ảnh đã lưu · camera đã dừng')
+
+    def set_processing(self,active):
+        for button in (self.run_button,self.batch_button,self.segment_button,self.save_button,*self.edit_buttons):
+            button.setEnabled(not active)
+        self.annotation.setEnabled(not active)
+        self.checkpoint.setEnabled(not active); self.device.setEnabled(not active)
+        if active: self.annotation.mode = 'view'
+
+    def processing_finished(self):
+        self.set_processing(False)
+
+    def annotation_config(self):
+        config = copy.deepcopy(self.config)
+        config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
+        return config
+
     def connect_camera(self):
+        if self.processing(): self.message('Chờ xử lý hoàn tất hoặc bấm Dừng xử lý.'); return
         if self.camera is not None:
             self.timer.stop(); self.camera.stop(); self.camera = None; self.pose = None; self.frame = None; return
         try:
@@ -264,6 +326,7 @@ class Studio(QMainWindow):
         except (ValueError,cv2.error) as exc: self.message(str(exc))
 
     def update_frame(self):
+        if self.camera is None: return
         try:
             self.frame = self.camera.read(); self.frame['host_timestamp_unix'] = time.time()
             self.pose = None; self.pose_report = {}
@@ -302,6 +365,7 @@ class Studio(QMainWindow):
         except (OSError, ValueError, cv2.error) as exc: self.message(str(exc))
 
     def capture_checked(self):
+        if self.processing(): self.message('Đang xử lý ảnh đã lưu; chờ hoàn tất trước khi chụp.'); return
         if self.frame is None or self.pose is None:
             self.message('Chưa có RGB và pose nền/robot hợp lệ. Khởi tạo tâm hoặc quay lại góc còn theo dõi được.'); return
         if time.time()-self.frame.get('host_timestamp_unix',0) > 1:
@@ -373,7 +437,7 @@ class Studio(QMainWindow):
         self.message(f"Đã lưu {len(self.records)} view. Khoảng trống góc lớn nhất {quality['max_azimuth_gap_deg']:.0f}°. Thu khoảng 50 ảnh, nhiều độ cao; giữ vật cố định.")
 
     def new_session(self):
-        if self.worker is not None and self.worker.isRunning():
+        if self.processing():
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi đổi phiên.'); return
         self.timer.stop()
         if self.camera: self.camera.stop(); self.camera = None
@@ -385,10 +449,11 @@ class Studio(QMainWindow):
         self.frames.clear(); self.annotation.image = None; self.annotation.mask = None; self.annotation.update()
         self.live.image = None; self.live.mask = None; self.live.update()
         self.mesh_view.vertices = None; self.mesh_view.update(); self.progress.setValue(0)
+        self.annotation_status.setText('Chọn ảnh hoặc phân đoạn toàn bộ phiên.')
         self.message('Đã tạo phiên mới; dữ liệu phiên cũ vẫn được giữ. Kết nối camera để bắt đầu.')
 
     def open_session(self):
-        if self.worker is not None and self.worker.isRunning():
+        if self.processing():
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi mở phiên khác.'); return
         path = QFileDialog.getExistingDirectory(self, 'Mở phiên RGB + pose', str(ROOT/'data/scans'))
         if not path: return
@@ -409,38 +474,92 @@ class Studio(QMainWindow):
             if (Path(path)/'workspace.json').exists():
                 volume = read_json(Path(path)/'workspace.json'); self.radius.setValue(volume['radius_m']*100); self.height.setValue(volume['height_m']*100)
             if records: self.frames.setCurrentRow(0)
+            self.refresh_annotation_states()
+            self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu; có thể phân đoạn toàn bộ rồi tái tạo.')
         except Exception as exc: self.message(str(exc))
 
-    def select_view(self, name):
+    def refresh_annotation_states(self):
+        directory = Path(self.path.text())
+        labels = read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
+        predictions = prediction_index(directory)
+        light = self.frames.palette().color(QPalette.ColorRole.Base).lightness()>128
+        for index in range(self.frames.count()):
+            item = self.frames.item(index); name = item.text(); label = labels.get(name,{})
+            if label.get('source')=='manual' and label.get('human_reviewed'):
+                color,text = ('#17834d' if light else '#63d69c'),'Nhãn đã được người dùng kiểm tra'
+            elif name in predictions:
+                issues = predictions[name].get('needs_review_reasons',[])
+                color,text = (('#b52e1e' if light else '#ff8d75'),'; '.join(issues)) if issues else (('#806000' if light else '#f0cc68'),'Mask tự động · chưa kiểm tra')
+            else: color,text = self.frames.palette().color(QPalette.ColorRole.Text),'Chưa có mask'
+            item.setForeground(QColor(color)); item.setToolTip(text)
+
+    def select_view(self,name):
         if not name: return
-        directory = Path(self.path.text()); image = cv2.imread(str(directory/'color'/f'{name}.png'))
-        if image is None: self.message('Không đọc được RGB.'); return
-        mask = None
-        if (directory/'labels.json').exists():
-            labels = read_json(directory/'labels.json')
-            if name in labels and labels[name].get('source') in ('manual', 'synthetic_ground_truth'):
-                mask = cv2.imread(str(directory/labels[name]['path']), 0)
-        self.label_name = name; self.label_edited = False; self.annotation.set_image(image, mask)
+        try:
+            directory = Path(self.path.text()); image = cv2.imread(str(directory/'color'/f'{name}.png'))
+            if image is None: raise ValueError('Không đọc được RGB.')
+            mask = None; status = 'Chưa có mask · bấm Tự phân đoạn toàn bộ ảnh.'
+            labels = read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
+            if name in labels and labels[name].get('source') in ('manual','synthetic_ground_truth'):
+                mask = cv2.imread(str(directory/labels[name]['path']),0)
+                if mask is None: raise ValueError(f'Không đọc được nhãn {name}.')
+                status = 'Nhãn đã kiểm tra' if labels[name]['source']=='manual' else 'Mask chuẩn tổng hợp'
+            elif (directory/'predictions.json').exists():
+                session = AnnotationSession(directory,self.annotation_config(),self.checkpoint.text() or None,self.device.currentText())
+                record = next(r for r in session.records if r['stem']==name)
+                rgb,roi,background = session.inputs(record)
+                cached = cached_prediction(directory,name,session.context(rgb,roi,background))
+                if cached is not None:
+                    mask,metadata = cached
+                    issues = metadata.get('needs_review_reasons',[])
+                    status = 'Mask tự động · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
+                else: status = 'Mask cũ không khớp ảnh/ROI/phương pháp · phân đoạn lại.'
+            self.label_name = name; self.label_edited = False; self.annotation.set_image(image,mask)
+            self.annotation_status.setText(f'{name} · {status}')
+        except Exception as exc: self.message(str(exc))
 
     def segment_selected(self):
+        if self.processing(): return
         if not self.label_name: self.message('Chọn một view trong danh sách.'); return
+        if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi phân đoạn lại.'); return
         try:
-            directory = Path(self.path.text()); image = self.annotation.image
-            record = next(r for r in self.records if r['stem'] == self.label_name)
-            roi_path = directory/'roi'/f'{self.label_name}.png'
-            roi = cv2.imread(str(roi_path), 0) if roi_path.exists() else workspace_roi(image.shape[:2], np.asarray(record['T_cam_from_world']), intrinsics_matrix(self.intrinsics), self.radius.value()/100, self.height.value()/100)
-            bg_path = directory/'background'/f'{self.label_name}.png'
-            if not bg_path.is_file() and record.get('pose_source') == 'synthetic_ground_truth': bg_path = directory/'background.png'
-            background = cv2.imread(str(bg_path)) if bg_path.exists() else None
-            if self.checkpoint.text():
-                result, _ = LearnedSegmenter(self.checkpoint.text(), self.device.currentText()).segment(image, roi, background)
-            else:
-                result = classical_segment(image, roi, self.config['segmentation'], background).mask
-            self.annotation.set_image(image, result); self.label_edited = False
-            self.message('Kiểm tra thân vật và lỗ quai, tô/xóa nếu cần rồi lưu nhãn.')
+            self.pause_capture()
+            session = AnnotationSession(Path(self.path.text()),self.annotation_config(),self.checkpoint.text() or None,self.device.currentText())
+            record = next(r for r in session.records if r['stem']==self.label_name)
+            image,_,_ = session.inputs(record); mask,metadata = session.predict(record,force=True)
+            self.annotation.set_image(image,mask); self.label_edited = False
+            self.annotation_status.setText(f'{self.label_name} · Mask tự động · chưa kiểm tra')
+            self.refresh_annotation_states()
+            self.message('Đã lưu mask dự đoán. Có thể tái tạo ngay; sửa mask khi cần rồi lưu nhãn đã kiểm tra.')
         except Exception as exc: self.message(str(exc))
 
+    def segment_all(self):
+        if self.processing(): return
+        if not self.records: self.message('Chụp hoặc mở phiên ảnh trước khi phân đoạn.'); return
+        if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi phân đoạn toàn bộ.'); return
+        self.pause_capture(); self.set_processing(True); self.progress.setValue(0)
+        self.segmentation_worker = SegmentationThread(Path(self.path.text()),self.annotation_config(),
+                                                       self.device.currentText(),self.checkpoint.text() or None)
+        self.segmentation_worker.status.connect(lambda value,text:(self.progress.setValue(value),self.message(text)))
+        self.segmentation_worker.viewReady.connect(self.prediction_ready)
+        self.segmentation_worker.completed.connect(self.segmentation_completed)
+        self.segmentation_worker.failed.connect(self.failed)
+        self.segmentation_worker.finished.connect(self.processing_finished)
+        self.segmentation_worker.start()
+
+    def prediction_ready(self,name):
+        self.refresh_annotation_states()
+        if not self.label_edited and self.label_name==name: self.select_view(name)
+
+    def segmentation_completed(self,report):
+        self.refresh_annotation_states()
+        if self.label_name and not self.label_edited: self.select_view(self.label_name)
+        self.message(f"{'Đã dừng' if report['cancelled'] else 'Hoàn tất'}: {report['predicted']} mask tự động, "
+                     f"giữ {report['reviewed_preserved']} nhãn đã kiểm tra, {report['needs_review']} mask có cảnh báo, {len(report['failed'])} ảnh lỗi. "
+                     'Có thể bấm Tái tạo; nhãn dự đoán không được tính là nhãn đã kiểm tra.')
+
     def save_label(self):
+        if self.processing(): return
         if not self.label_name or self.annotation.mask is None or not self.annotation.mask.any():
             self.message('Chưa có mask để lưu.'); return
         directory = Path(self.path.text()); (directory/'labels').mkdir(exist_ok=True)
@@ -449,37 +568,48 @@ class Studio(QMainWindow):
         labels[self.label_name] = {'source': 'manual', 'path': f'labels/{self.label_name}.png',
                                   'human_reviewed': True, 'brush_edited': self.label_edited,
                                   'pretrained_weights_used': False}
-        write_json(directory/'labels.json', labels); self.message('Đã lưu nhãn do người dùng kiểm tra, có thể dùng huấn luyện mạng của nhóm.')
+        write_json(directory/'labels.json', labels)
+        self.label_edited = False; self.refresh_annotation_states()
+        self.annotation_status.setText(f'{self.label_name} · Nhãn đã kiểm tra')
+        self.message('Đã lưu nhãn do người dùng kiểm tra, có thể dùng huấn luyện mạng của nhóm.')
 
     def choose_checkpoint(self):
+        if self.processing(): return
         path, _ = QFileDialog.getOpenFileName(self, 'Checkpoint GlassMaskNet tự huấn luyện', str(ROOT/'models'), 'PyTorch (*.pt)')
         if path: self.checkpoint.setText(path)
 
     def run_reconstruction(self):
-        if self.worker is not None and self.worker.isRunning(): return
+        if self.processing(): return
+        if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi tái tạo.'); return
         if len(self.records) < 3:
             self.message('Cần ít nhất 3 view có pose khác nhau. Quét đủ vòng cho kết quả đáng tin cậy hơn.'); return
+        self.pause_capture()
         config = copy.deepcopy(self.config); config['reconstruction']['iterations'] = self.steps.value()
         config['allow_estimated_poses'] = self.pose_mode.currentIndex() == 0
         config['workspace'].update(radius_m=self.radius.value()/100, height_m=self.height.value()/100)
         output = Path(self.path.text())/'reconstruction'
         self.worker = ReconstructionThread(Path(self.path.text()), config, self.device.currentText(), output, self.checkpoint.text() or None)
         self.worker.status.connect(lambda value, text: (self.progress.setValue(value), self.message(text)))
+        self.worker.viewReady.connect(self.prediction_ready)
         self.worker.failed.connect(self.failed); self.worker.completed.connect(self.completed)
-        self.run_button.setEnabled(False); self.worker.start()
+        self.worker.finished.connect(self.processing_finished)
+        self.set_processing(True); self.worker.start()
 
     def completed(self, result):
-        mesh, report = result; self.mesh_view.set_mesh(mesh); self.tabs.setCurrentIndex(2); self.run_button.setEnabled(True)
+        self.progress.setValue(100)
+        mesh, report = result; self.mesh_view.set_mesh(mesh); self.tabs.setCurrentIndex(2)
         self.message(f"Hoàn tất trên {report['device']} · {report['object_count']} thành phần · IoU {report['median_iou']:.1%}. Kích thước mm cần mẫu chuẩn kiểm chứng.")
 
-    def failed(self, text): self.run_button.setEnabled(True); self.message(text)
+    def failed(self,text): self.message(text)
     def cancel(self):
-        if self.worker is not None and self.worker.isRunning(): self.worker.requestInterruption()
+        for worker in (self.worker,self.segmentation_worker):
+            if worker is not None and worker.isRunning(): worker.requestInterruption()
 
-    def closeEvent(self, event):
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.requestInterruption()
-            if not self.worker.wait(2500): self.message('Đang dừng tối ưu...'); event.ignore(); return
+    def closeEvent(self,event):
+        self.cancel()
+        for worker in (self.worker,self.segmentation_worker):
+            if worker is not None and worker.isRunning() and not worker.wait(2500):
+                self.message('Đang dừng xử lý...'); event.ignore(); return
         self.timer.stop()
         if self.camera: self.camera.stop()
         event.accept()
