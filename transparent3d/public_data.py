@@ -1,5 +1,6 @@
 """Public DATA acquisition only: provenance, bounded HTTP ranges, no model weights."""
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor,as_completed
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
+import threading
 from transparent3d.scene import write_json
 
 
@@ -33,22 +35,61 @@ class HTTPRangeFile(io.RawIOBase):
     """Seekable ZIP access without downloading a 15 GB archive in full."""
     def __init__(self,url,budget=256*1024**2,block_size=1024**2):
         self.url=url;self.budget=budget;self.block_size=block_size;self.transferred=0;self.position=0;self.cache=OrderedDict()
+        self.cache_limit=8;self._reserved=0;self._transfer_lock=threading.Lock()
         _,total=self._fetch(0,1);self.size=total
 
     def _fetch(self,start,length):
-        if self.transferred+length>self.budget:raise ValueError('Vượt ngân sách tải tập con; chưa tải toàn bộ archive.')
+        with self._transfer_lock:
+            if self.transferred+self._reserved+length>self.budget:raise ValueError('Vượt ngân sách tải tập con; chưa tải toàn bộ archive.')
+            self._reserved+=length
         end=start+length-1
         separator='&' if '?' in self.url else '?'
         url=self.url+separator+urllib.parse.urlencode({'transparent3d_range':f'{start}-{end}'})
         request=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','User-Agent':'Transparent3D-research-data/1.0'})
-        with urllib.request.urlopen(request,timeout=45) as response:
-            content_range=response.headers.get('Content-Range','')
-            if response.status!=206 or not content_range.startswith(f'bytes {start}-{end}/'):
-                raise ValueError('Nguồn không hỗ trợ byte range đúng; dừng trước khi tải cả archive.')
-            data=response.read(length+1)
-            if len(data)!=length:raise ValueError('Byte range thiếu hoặc sai kích thước.')
-            total=int(content_range.rsplit('/',1)[1])
-        self.transferred+=len(data);return data,total
+        downloaded=0
+        try:
+            with urllib.request.urlopen(request,timeout=45) as response:
+                content_range=response.headers.get('Content-Range','')
+                if response.status!=206 or not content_range.startswith(f'bytes {start}-{end}/'):
+                    raise ValueError('Nguồn không hỗ trợ byte range đúng; dừng trước khi tải cả archive.')
+                data=response.read(length+1)
+                downloaded=len(data)
+                if len(data)!=length:raise ValueError('Byte range thiếu hoặc sai kích thước.')
+                total=int(content_range.rsplit('/',1)[1])
+            return data,total
+        finally:
+            with self._transfer_lock:
+                self.transferred+=downloaded;self._reserved-=length
+
+    def prefetch_members(self,archive,names,output,workers=4,progress=None):
+        """Fetch independent ZIP blocks concurrently, then decode/verify serially.
+
+        Only absent selected members are prefetched. Existing files still go
+        through extract_members CRC/SHA checks; the seek cursor is never shared
+        between download threads. The same byte budget covers all workers.
+        """
+        blocks=set();output=Path(output)
+        for name in names:
+            info=archive.getinfo(name);path=Path(name)
+            if path.is_absolute() or '..' in path.parts:raise ValueError('Tên archive không an toàn.')
+            if path.suffix.lower() not in ('.png','.jpg','.json','.npy','.ply','.txt') or info.file_size>32*1024**2:
+                raise ValueError('Chỉ tải thành viên dữ liệu có kích thước trong giới hạn.')
+            if (output/path).exists():continue
+            # ZIP local header = 30 bytes + encoded name + extra. Use the
+            # central extra length plus a 2 KiB allowance; ordinary reads can
+            # fetch any additional header blocks under the same budget.
+            start=info.header_offset
+            end=min(self.size,start+30+len(name.encode('utf-8'))+len(info.extra)+2048+info.compress_size)
+            blocks.update(range(start//self.block_size,(max(start,end-1))//self.block_size+1))
+        blocks=sorted(blocks-set(self.cache))
+        lengths={b:min(self.block_size,self.size-b*self.block_size) for b in blocks}
+        if self.transferred+sum(lengths.values())>self.budget:raise ValueError('Tập con vượt ngân sách byte range.')
+        self.cache_limit=max(self.cache_limit,len(self.cache)+len(blocks))
+        with ThreadPoolExecutor(max_workers=max(1,min(int(workers),8))) as pool:
+            futures={pool.submit(self._fetch,b*self.block_size,lengths[b]):b for b in blocks}
+            for done,future in enumerate(as_completed(futures),1):
+                self.cache[futures[future]]=future.result()[0]
+                if progress:progress(done,len(blocks),self.transferred)
 
     def seekable(self):return True
     def readable(self):return True
@@ -66,7 +107,7 @@ class HTTPRangeFile(io.RawIOBase):
             if block not in self.cache:
                 start=block*self.block_size
                 self.cache[block]=self._fetch(start,min(self.block_size,self.size-start))[0]
-                if len(self.cache)>8:self.cache.popitem(last=False)
+                if len(self.cache)>self.cache_limit:self.cache.popitem(last=False)
             data=self.cache[block];offset=self.position%self.block_size;n=min(size,len(data)-offset)
             chunks.append(data[offset:offset+n]);self.position+=n;size-=n
         return b''.join(chunks)
@@ -130,6 +171,13 @@ def fetch_transcg_subset(output,scenes=(6,7),views=20,progress=None):
             metadata=json.loads((output/path).read_text());scene_metadata[str(scene)]=metadata
             valid=metadata['D435_valid_perspective_list']
             selected=[valid[i] for i in np.unique(np.linspace(0,len(valid)-1,min(views,len(valid))).astype(int))]
+            selected_names=[]
+            for perspective in selected:
+                prefix=f'transcg/scene{scene}/{perspective}/'
+                selected_names += [prefix+n for n in ['rgb1.png','depth1.png','depth1-gt.png','depth1-gt-mask.png']]
+                selected_names += [prefix+f'corrected_pose/{model}.npy' for model in metadata['model_list']]
+            data_reader.prefetch_members(archive,selected_names,output,
+                progress=(lambda i,n,b:progress(f'{scene}:blocks',i,n,b)) if progress else None)
             for index,perspective in enumerate(selected):
                 prefix=f'transcg/scene{scene}/{perspective}/'
                 names=[prefix+n for n in ['rgb1.png','depth1.png','depth1-gt.png','depth1-gt-mask.png']]
@@ -142,6 +190,7 @@ def fetch_transcg_subset(output,scenes=(6,7),views=20,progress=None):
     with zipfile.ZipFile(info_reader) as archive:
         names=[n for n in archive.namelist() if n=='transcg/metadata.json' or '/camera_intrinsics/' in n and n.endswith('.npy')]
         names += [n for n in archive.namelist() if '/models/' in n and n.endswith('.ply') and int(Path(n).name.split('-')[0]) in objects]
+        info_reader.prefetch_members(archive,names,output)
         members+=extract_members(archive,names,output)
     train_objects={o for m in scene_metadata.values() if m['split']=='train' for o in m['model_list']}
     test_objects={o for m in scene_metadata.values() if m['split']=='test' for o in m['model_list']}

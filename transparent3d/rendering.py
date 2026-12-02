@@ -20,6 +20,59 @@ def cross2(a, b):
     return a[..., 0]*b[..., 1]-a[..., 1]*b[..., 0]
 
 
+class _ContourDistance(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,pixels,segments,pixel_chunk,segment_chunk):
+        ctx.save_for_backward(pixels,segments);ctx.pixel_chunk=pixel_chunk
+        start=segments[:,0];vector=segments[:,1]-start
+        lengths=vector.square().sum(-1).clamp_min(1e-8);distances=[]
+        for block in pixels.split(pixel_chunk):
+            best=block.new_full((len(block),),float('inf'))
+            for offset in range(0,len(start),segment_chunk):
+                a=start[offset:offset+segment_chunk];v=vector[offset:offset+segment_chunk]
+                delta=block[:,None]-a[None]
+                t=((delta*v).sum(-1)/lengths[offset:offset+segment_chunk]).clamp(0,1)
+                nearest=a+t[...,None]*v
+                values=(block[:,None]-nearest).square().sum(-1).amin(-1)
+                best=torch.minimum(best,values)
+            distances.append((best+1e-6).sqrt())
+        return torch.cat(distances)
+
+    @staticmethod
+    def backward(ctx,upstream):
+        pixels,segments=ctx.saved_tensors
+        pixel_gradient=torch.zeros_like(pixels) if ctx.needs_input_grad[0] else None
+        edge_gradient=torch.zeros_like(segments) if ctx.needs_input_grad[1] else None
+        # Recompute one bounded tile at a time. Unlike selecting one winner,
+        # dense amin here preserves PyTorch's averaged gradient at equal minima.
+        # No pixel-by-edge activation survives between forward and backward.
+        chunk=min(ctx.pixel_chunk,max(1,2**20//max(1,len(segments))))
+        for begin in range(0,len(pixels),chunk):
+            end=min(begin+chunk,len(pixels))
+            with torch.enable_grad():
+                block=pixels[begin:end].detach().requires_grad_(ctx.needs_input_grad[0])
+                edges=segments.detach().requires_grad_(ctx.needs_input_grad[1])
+                a=edges[:,0];v=edges[:,1]-a
+                t=(((block[:,None]-a)*v).sum(-1)/v.square().sum(-1).clamp_min(1e-8)).clamp(0,1)
+                q=a+t[...,None]*v
+                values=((block[:,None]-q).square().sum(-1).amin(-1)+1e-6).sqrt()
+                variables=([block] if ctx.needs_input_grad[0] else [])+([edges] if ctx.needs_input_grad[1] else [])
+                gradients=torch.autograd.grad(values,variables,upstream[begin:end],create_graph=False)
+            if pixel_gradient is not None:pixel_gradient[begin:end]=gradients[0]
+            if edge_gradient is not None:edge_gradient+=gradients[-1]
+        return pixel_gradient,edge_gradient,None,None
+
+
+def contour_distance(pixels,segments,pixel_chunk=1024,segment_chunk=512):
+    """Exact distances and first derivatives, including averaged equal minima.
+
+    Save only pixels/segments. Recompute bounded distance tiles in backward,
+    retaining the original dense-amin derivative without its activation graph.
+    Higher-order renderer derivatives are not implemented or used by fitting.
+    """
+    return _ContourDistance.apply(pixels,segments,pixel_chunk,segment_chunk)
+
+
 @torch.no_grad()
 def hard_silhouette(uv, faces, shape):
     """Sparse triangle bounding-box rasterization on the selected device.
@@ -87,14 +140,6 @@ def soft_silhouette(vertices, faces, pose, K, shape, sigma=1.):
     ys, xs = torch.meshgrid(torch.arange(shape[0], device=vertices.device),
                             torch.arange(shape[1], device=vertices.device), indexing='ij')
     pixels = torch.stack((xs, ys), -1).reshape(-1, 2).to(vertices.dtype)
-    start = segments[:, 0]; vector = segments[:, 1]-start
-    lengths = vector.square().sum(-1).clamp_min(1e-8)
-    distances = []
-    for block in pixels.split(1024):
-        displacement = block[:, None]-start[None]
-        fraction = ((displacement*vector).sum(-1)/lengths).clamp(0, 1)
-        nearest = start+fraction[..., None]*vector
-        distances.append(((block[:, None]-nearest).square().sum(-1).amin(-1)+1e-6).sqrt())
-    distance = torch.cat(distances).reshape(shape)
+    distance = contour_distance(pixels,segments).reshape(shape)
     sign = hard.to(vertices.dtype)*2-1
     return (sign*distance/max(sigma, .1)).sigmoid()

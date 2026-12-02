@@ -36,6 +36,16 @@ class StudioTests(unittest.TestCase):
         self.assertIsNone(self.window.camera)
         self.assertFalse(self.window.timer.isActive())
 
+    def test_open_calibrated_public_scene_displays_workspace_above_live_defaults(self):
+        from unittest.mock import patch
+        self.prepare_annotation_session()
+        write_json(self.root/'workspace.json',{'radius_m':.32,'height_m':.6})
+        with patch('transparent3d.studio.QFileDialog.getExistingDirectory',return_value=str(self.root)):
+            self.window.open_session()
+        self.assertAlmostEqual(self.window.radius.value(),32.)
+        self.assertAlmostEqual(self.window.height.value(),60.)
+        self.assertEqual(self.window.tabs.count(),3)
+
     def test_new_session_does_not_delete_prior_data_or_keep_old_pose_records(self):
         (self.root/'saved.txt').write_text('keep')
         self.window.records = [{'stem': '0000'}]; self.window.path.setReadOnly(True)

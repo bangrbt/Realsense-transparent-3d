@@ -54,6 +54,8 @@ Lệnh clone trên lấy nhánh tích hợp của chủ dự án trong thời gi
 
 Cần PyTorch có CUDA tương thích driver để chạy `--device cuda`. `doctor` kiểm tra phép tính GPU và backprop renderer; chương trình báo lỗi nếu CUDA không hoạt động. Khi cần kiểm tra CPU, chọn `--device cpu` tường minh. Cài đặt không tải checkpoint. OpenCV, PyTorch, SciPy, RealSense SDK, Open3D và Qt là thư viện nền tảng; mã model nằm trong repo.
 
+Renderer tính khoảng cách biên theo các khối pixel/cạnh, chỉ giữ tọa độ pixel và cạnh cho backward rồi tính lại từng khối có giới hạn bộ nhớ. Cách này giữ nguyên giá trị và đạo hàm bậc một của phép tính dense, kể cả việc chia đều gradient khi nhiều cạnh cùng đạt cực tiểu; không lưu toàn bộ đồ thị cho mọi cặp pixel–cạnh. Đạo hàm renderer bậc cao hơn chưa được triển khai và không dùng trong tối ưu hiện tại. Các kiểm tra đối chiếu với phép tính dense, trường hợp đồng khoảng cách và lượng tensor được giữ cho backward.
+
 Trên máy hiện tại có thể chạy trực tiếp:
 
 ```bash
@@ -235,7 +237,32 @@ Chỉ tải **dữ liệu/nhãn/hiệu chuẩn**; không tải model của nhà 
   --checkpoint models/public_pilot/glassmask_transcg.pt --device cuda --out outputs/transcg_mask_test.json
 ```
 
-Downloader đọc từng vùng byte ZIP, dừng nếu máy chủ không hỗ trợ Range; giới hạn 384 MiB cho archive cảnh và 128 MiB cho archive thông tin mỗi lần. Không tải nguyên gói cảnh khoảng 14 GB. `provenance.json` lưu URL, split, danh sách file và SHA256; chạy lại kiểm CRC dữ liệu đã có và không ghi đè file khác nguồn. Tập con ba cảnh trên có **60 ảnh tải về** và 9 vật vật lý không trùng giữa train/validation/test; importer loại một số pose không nhất quán nên số ảnh đủ điều kiện ghép 3D ít hơn. Dữ liệu, checkpoint và kết quả đều nằm ngoài Git.
+Downloader đọc từng vùng byte ZIP, dừng nếu máy chủ không hỗ trợ Range; giới hạn 384 MiB cho archive cảnh và 128 MiB cho archive thông tin mỗi lần. Các block độc lập được tải bằng bốn luồng, dùng chung ngân sách byte; giải nén và kiểm tra CRC tuần tự. Không tải nguyên gói cảnh khoảng 14 GB. `provenance.json` lưu URL, split, danh sách file và SHA256; chạy lại kiểm CRC dữ liệu đã có và không ghi đè file khác nguồn. Tập con ba cảnh trên có **60 ảnh tải về** và 9 vật vật lý không trùng giữa train/validation/test; importer loại một số pose không nhất quán nên số ảnh đủ điều kiện ghép 3D ít hơn. Dữ liệu, checkpoint và kết quả đều nằm ngoài Git.
+
+Thử quy trình RGB-D hiện tại trên các vật khác, không huấn luyện mạng phân đoạn hoặc tải trọng số:
+
+```bash
+.venv/bin/python project.py fetch-data transcg --scenes 8 9 --views 30 --out data/public/transcg_additional
+.venv/bin/python project.py import-data transcg data/public/transcg_additional --scene 8 --out data/datasets/transcg_scene8_test
+.venv/bin/python project.py import-data transcg data/public/transcg_additional --scene 9 --out data/datasets/transcg_scene9_train
+.venv/bin/python scripts/run_public_benchmark.py data/datasets/transcg_scene8_test \
+  data/datasets/transcg_scene9_train --device cuda --iterations 1200 --out outputs/public_rgbd_test
+```
+
+Script lưu mask/viền tự động, IoU so với nhãn nhà phát hành, mesh/đám mây điểm, hình so sánh cùng thang tọa độ và sai số bề mặt theo mm. RGB và **raw depth** là đầu vào; pose và workspace lấy từ bộ nhập đã hiệu chuẩn. GT depth và CAD không đưa vào tối ưu. Chạy `--gt-masks` với thư mục output khác chỉ để chẩn đoán riêng hình học từ mask chuẩn; không ghi kết quả này thành chất lượng quy trình tự động. Các cảnh thuộc official train vẫn được dùng làm lượt quét mới để tối ưu ObjectSDF từng cảnh, không dùng nhãn của chúng để huấn luyện GlassMaskNet trong phép thử này. Output đã có `evaluation.json` không được ghi đè; chọn thư mục mới cho lượt tái tạo khác.
+
+TransCG gắn gá marker IR lên vật rồi quét cả cụm để tạo mesh chuẩn ([mục III-B, III-E của bài báo](https://arxiv.org/pdf/2202.08471)). Ảnh, mask và CAD trong lượt thử có cả phần gá; IoU và sai số bề mặt theo CAD này chưa phải số đo riêng phần kính. Việc nhập pose có sẵn không thêm nhận diện ArUco vào quy trình D455 của dự án. Không đồng nhất thử nghiệm có pose nhà phát hành với độ chính xác tracking cầm tay.
+
+Có thể thêm `--prepare-only --device cpu` để chuẩn bị mask khi GPU đang dùng cho tác vụ khác, rồi chạy lại cùng output bằng `--device cuda`. Cache được kiểm SHA256 của RGB/depth/pose/cấu hình và từng mask; dữ liệu thay đổi hoặc nhãn GT bị đưa nhầm vào cache sẽ bị từ chối. Lượt chuẩn bị không được báo thành kết quả tái tạo 3D.
+
+Lượt thử ngày 03/12/2026: tải 60 góc, 431 tệp được kiểm SHA256, gồm 6 vật mới. Sau kiểm tra pose còn 54 góc. Hai lượt dưới đây dùng renderer cuối, **600 bước CUDA/cảnh**, không dùng mask GT để tối ưu và không tải trọng số có sẵn:
+
+| Cảnh | Vật trong cảnh | Góc hợp lệ | IoU mask tự động | Sai số bề mặt TB | P95 |
+|---|---|---:|---:|---:|---:|
+| 8, official test | 3 chai | 28 | 82,84% | 6,33 mm | 15,80 mm |
+| 9, official train | Cốc, ly, lọ đựng xà phòng | 26 | 77,68% | 7,54 mm | 23,89 mm |
+
+Các sai số tính trên hợp các mesh chuẩn của cảnh, bao gồm gá marker, không căn chỉnh ICP hoặc scale theo GT. Đây là pilot 600 bước, chưa phải phép đo riêng bề mặt kính hay kết quả toàn bộ benchmark. Cả hai cảnh vẫn được đánh dấu `needs_review`; cảnh 9 có bốn thành phần mesh thay vì ba vùng vật đề xuất. Bộ nhớ PyTorch cấp phát cao nhất lần lượt khoảng 1162 và 1076 MiB. Báo cáo có ảnh nằm ở `outputs/public_data_trials_20261203/report.html`; dữ liệu đã tải ở `data/public/transcg_additional/`. Trên máy thực nghiệm, mở `data/datasets/transcg_scene8_test` hoặc `data/datasets/transcg_scene9_train` trong Studio để xem mask và mesh đã lưu; bố cục ba tab được giữ nguyên.
 
 Nhãn nhà phát hành ghi `dataset_ground_truth`, không giả thành nhãn người dùng đã sửa. Bộ tạo dataset chặn official test/validation đưa vào train và chặn trùng object ID giữa các phần công khai. Scene 10 thuộc official train nhưng được giữ riêng cho validation của thí nghiệm nhỏ; scene 7 thuộc official test, không chọn checkpoint/ngưỡng bằng nó. Bộ con này không đại diện cho toàn bộ benchmark TransCG.
 

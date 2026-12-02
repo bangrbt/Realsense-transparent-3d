@@ -563,7 +563,13 @@ class Studio(QMainWindow):
             self.background = None; self.background_pose = None; self.origin_evidence = None; self.box = None
             self.frames.clear(); self.frames.addItems([r['stem'] for r in records])
             if (Path(path)/'workspace.json').exists():
-                volume = read_json(Path(path)/'workspace.json'); self.radius.setValue(volume['radius_m']*100); self.height.setValue(volume['height_m']*100)
+                volume = read_json(Path(path)/'workspace.json')
+                radius_cm=float(volume['radius_m'])*100;height_cm=float(volume['height_m'])*100
+                # Imported calibrated scenes can exceed live-capture defaults.
+                # Display their actual workspace instead of silently clipping it.
+                self.radius.setMaximum(max(self.radius.maximum(),float(np.ceil(radius_cm))))
+                self.height.setMaximum(max(self.height.maximum(),float(np.ceil(height_cm))))
+                self.radius.setValue(radius_cm);self.height.setValue(height_cm)
             if records: self.frames.setCurrentRow(0)
             self.refresh_annotation_states()
             self.mesh_view.vertices=None;self.mesh_view.faces=None;self.mesh_view.update()

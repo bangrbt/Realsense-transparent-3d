@@ -18,6 +18,31 @@ from transparent3d.geometry import orbit_pose
 
 
 class PublicDataTests(unittest.TestCase):
+    def test_prefetch_keeps_cursor_and_checks_budget_before_parallel_requests(self):
+        buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,'w') as archive:
+            archive.writestr('data/rgb.png',b'rgb'*500)
+            archive.writestr('data/depth.png',b'depth'*500)
+            archive.writestr('unselected.bin',b'x'*20000)
+        data=buffer.getvalue();requests=[]
+        class Response(io.BytesIO):status=206
+        def fetch(request,timeout):
+            start,end=map(int,re.findall(r'\d+',request.get_header('Range')))
+            requests.append((start,end));r=Response(data[start:end+1])
+            r.headers={'Content-Range':f'bytes {start}-{end}/{len(data)}'};return r
+        with TemporaryDirectory() as folder,patch('urllib.request.urlopen',side_effect=fetch):
+            reader=HTTPRangeFile('https://data.example/d.zip',budget=100000,block_size=256)
+            with zipfile.ZipFile(reader) as archive:
+                reader.budget=reader.transferred+1;count=len(requests)
+                with self.assertRaises(ValueError):reader.prefetch_members(archive,['data/rgb.png'],folder)
+                self.assertEqual(len(requests),count)
+                reader.budget=100000;position=reader.tell()
+                reader.prefetch_members(archive,['data/rgb.png','data/depth.png'],folder,workers=3)
+                self.assertEqual(reader.tell(),position);count=len(requests)
+                extract_members(archive,['data/rgb.png','data/depth.png'],folder)
+                self.assertEqual(len(requests),count)
+                self.assertEqual((Path(folder)/'data/depth.png').read_bytes(),b'depth'*500)
+
     def test_http_zip_reads_only_ranges_and_enforces_transfer_budget(self):
         buffer=io.BytesIO()
         with zipfile.ZipFile(buffer,'w') as archive:
