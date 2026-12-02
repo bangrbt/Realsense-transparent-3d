@@ -1,6 +1,6 @@
 # Transparent3D — Xử lý ảnh và Thị giác robot
 
-Tái tạo vật trong suốt từ **RGB đa góc và tư thế camera**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3.
+Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3. Phần mềm xử lý nhiều hình dạng; độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
   O --> E[Chiếu kiểm tra ở góc giữ lại + đo với mẫu chuẩn]
 ```
 
-Depth trên kính **không** cung cấp bề mặt vật. Trong chế độ cầm tay, depth chỉ đặt hệ tọa độ trên bàn trống và tạo landmark trên nền đục ngoài thể tích quét. Mesh được học từ silhouette; đám mây điểm đầu ra được lấy mẫu trên mesh đó.
+Depth trên kính có thể xuyên đến nền, mất điểm hoặc cho điểm giả. Depth nền đục đặt hệ tọa độ và tạo landmark camera; phiên bản RGB-D còn chọn các mẫu nằm trên vật, ổn định cục bộ và khớp ít nhất hai góc train khác với baseline ≥5°. Những mẫu này bổ sung loss SDF, không ghép thẳng raw depth thành vật và không lấp depth thiếu. Kiểm tra nhất quán vẫn có thể nhận sai điểm; đây không phải ground truth. `points.ply` lấy mẫu trên mesh, `validated_depth_points.ply` chứa riêng bằng chứng sensor đã qua bộ lọc.
 
 ## Quan hệ với bài báo
 
@@ -65,14 +65,14 @@ cd /home/anhbang/XLA_ML
 
 1. Đặt bán kính/chiều cao vùng quét đủ chứa **toàn bộ** vật hoặc nhóm vật. Chuẩn bị bàn đục phẳng và nền tĩnh có họa tiết: sách, hộp, giấy có chữ ở ngoài vùng vật. Không cần bảng marker. Nền ít texture hoặc nền cũng bằng kính không phù hợp với chế độ cầm tay.
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
-3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Khi đủ pose, nhấn Space để lưu góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
+3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Nhấn **Space một lần** để lưu góc đầu và bật tự quét. Máy tự chọn ảnh rõ, pose ổn định và hướng mới; **A** bật/tạm dừng tự quét, Space vẫn chụp từng góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
 4. Thu khoảng 50 góc, chia ít nhất hai độ cao và có ảnh từ phía trên. Mỗi góc nên khác rõ ràng, khoảng 10–15°. Thường xuyên quay lại vùng nhìn ban đầu để tái định vị vào anchor. Nếu mất dấu, quay camera về góc trước, không xoay vật để thay thế.
 5. Tab **Phân đoạn và gán nhãn**: bấm **Tự phân đoạn toàn bộ ảnh** để xử lý cả phiên ở luồng nền. Chọn ảnh để xem mask phủ màu: vàng là dự đoán chưa kiểm tra, xanh là nhãn đã kiểm tra, đỏ là mask có cảnh báo. Có thể tái tạo ngay; chỉ dùng **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** cho những mask cần sửa. Các nhãn đã kiểm tra được giữ nguyên khi chạy lại batch và được ưu tiên khi tái tạo.
 6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
 
 Mask tự động được lưu ở `predictions/`, ảnh phủ màu ở `predictions/overlays/`, thông tin nguồn ở `predictions.json`. Chúng không được tự đánh dấu đã kiểm tra hoặc đưa vào tập nhãn huấn luyện. Bấm thẳng **Tái tạo** cũng tự thực hiện bước phân đoạn và lưu mask trước khi tối ưu. Tái tạo dùng lại mask khi RGB, ROI, nền và phương pháp/trọng số vẫn khớp; thay đầu vào sẽ làm cache hết hiệu lực. Khi phân đoạn hoặc tái tạo, Studio dừng camera để thông báo mất tracking không che tiến trình.
 
-**Chụp nền trống** chỉ hữu ích khi ảnh nền và ảnh có vật ở cùng góc, cùng vị trí camera. Nền không được dùng lại cho các góc khác. Có thể bỏ bước này và phân đoạn/kiểm tra nhãn thủ công; tránh nhấc vật rồi đặt lệch vị trí giữa các ảnh.
+Ảnh nền chụp riêng vẫn chỉ được ghép trực tiếp với cùng góc camera. Backend mới còn dựng nền đục 3D từ RGB-D bàn trống và các phần ngoài **toàn bộ thể tích vật** trong phiên, rồi tái chiếu nền vào mỗi camera bằng K/pose, z-buffer và hiệu chỉnh sáng. Không lấy RGB xuyên qua vật làm nền học. Đây là tham chiếu XLA, không phải mesh vật. Nền trống không nhìn thấy hết phòng hoặc pose sai vẫn gây nhầm phân đoạn; các vùng kính/lỗ xuyên mơ hồ được đánh dấu cần kiểm tra.
 
 Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng. Khi tái tạo có thể tối ưu pose graph ngoại tuyến trên nền đục: SIFT hai chiều, ORB bổ sung khi thiếu texture, RANSAC 3D/PnP và tối ưu SE(3) robust, cố định frame bàn trống. Các matching dự trữ dùng chọn/kiểm tra cạnh và quyết định chấp nhận; đây là validation nội bộ, không phải ground truth độc lập. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
 
@@ -80,7 +80,7 @@ Giao diện không lưu pose cũ khi tracking thất bại, không tiếp tục 
 
 ## RGB, RGB-D và độ chính xác hình học
 
-**Tối ưu bề mặt dùng RGB → silhouette đa góc + nội tại K + pose camera.** Depth của kính không được ghép TSDF hoặc fit thành bề mặt. Chế độ D455 cầm tay vẫn là quy trình RGB-D ở bước đặt hệ tọa độ và ước lượng pose trên nền đục. Khi dùng robot đã hiệu chuẩn tay–mắt, nguồn pose được thay bằng động học robot.
+**Tối ưu bề mặt dùng silhouette đa góc + K + pose + loss depth đã kiểm tra, khi đủ mẫu đáng tin.** Không dùng TSDF cho raw depth kính. Chế độ cầm tay dùng RGB-D nền đục để đặt hệ tọa độ và ước lượng pose. Khi dùng robot đã hiệu chuẩn tay–mắt, nguồn pose được thay bằng động học robot.
 
 Giữ nguyên bố cục, phong cách và thứ tự ba tab của Studio; các cải tiến bên dưới thuộc phần xử lý. Quy ước này được ghi trong `AGENTS.md`.
 
@@ -100,6 +100,9 @@ Các tùy chọn backend trong `reconstruction` của YAML:
 | `optimise_estimated_poses` | Thử hiệu chỉnh pose cầm tay đồng thời với SDF; không áp dụng cho pose robot/ground truth |
 | `pose_prior_weight` | Prior metric và độ biến thiên giữa lần chụp cho hiệu chỉnh pose; bắt buộc dương khi bật |
 | `support_plane_weight` | Không xuyên mặt bàn và có điểm tiếp xúc với bàn tại world z=0; dùng khi vật đặt trên mặt bàn đã khởi tạo |
+| `auto_bounds` | Thu hẹp thể tích từ các silhouette train; không dùng lớp vật, CAD hoặc chiều cao thật để ép hình |
+| `hull_initialization_steps` | Học khởi tạo SDF theo visual hull của chính cảnh, hỗ trợ nhiều thành phần và lỗ xuyên; không xác định được hốc khuất |
+| `depth_weight` | Loss robust trên mẫu raw depth qua kiểm tra không nằm trên bàn và nhất quán đa góc train; 0 tắt, thiếu mẫu tự bỏ qua |
 
 Hiệu chỉnh đồng thời cố định camera đầu, giới hạn **từng trục** tịnh tiến 30 mm và từng thành phần vector quay 3°. Chỉ mask train cung cấp gradient ảnh; pose của góc giữ lại chỉ chịu prior và ràng buộc liên tiếp. Đây vẫn là ước lượng dựa trên giả thiết vật/nền bất động, không thay thế hiệu chuẩn tay–mắt.
 
@@ -119,6 +122,8 @@ Hoặc đặt `pose_refinement: {enabled: true, feature_count: 2500}` trong YAML
 `report.json` ghi bước lưới theo mm, cấu hình thật, nguồn pose, trạng thái được chọn, IoU từng góc và `quality`. Góc giữ lại được chọn theo thứ tự chụp gốc trước khi lọc các hướng quá gần nhau, để hiệu chỉnh pose không vô tình đổi tập đánh giá. Khi đối chiếu báo cáo phiên bản trước, chỉ so sánh trực tiếp những ảnh được giữ lại ở cả hai lần chạy. Studio báo **Cần kiểm tra hình học** khi nhiều góc chiếu sai, held-out thấp hoặc mesh chạm biên thể tích. Các ngưỡng kiểm tra là heuristic của dự án. Bước lưới, IoU cao, mesh kín và số thành phần đều **không phải sai số bề mặt mm**.
 
 Silhouette chỉ ràng buộc biên ngoài nhìn thấy. Hốc khuất, độ dày thành kính và hình học khúc xạ không được xác định đầy đủ bằng loss này. Cần so sánh với mẫu chuẩn CAD/bề mặt đo độc lập, giữ đúng tỷ lệ và hệ tọa độ, trước khi kết luận vật tái tạo gần vật thật đến mức nào. Tăng lưới hoặc làm mịn riêng hình hiển thị không giải quyết được pose sai.
+
+`surface_evidence.ply` tô các vùng chỉ do prior hình học suy ra, có ràng buộc đường bao, hoặc gần mẫu depth đã kiểm tra. Đây là chẩn đoán sau tối ưu, không phải xác suất đúng hay bản đồ sai số chuẩn. Báo cáo chuyển sang cần kiểm tra nếu trên 35% diện tích thiếu ràng buộc quan sát theo heuristic này. Không được suy diễn hốc trong ly là đã đúng khi silhouette bên ngoài khớp.
 
 Nếu mới có chiều cao đo thật, kiểm tra riêng một chiều theo trục z của bàn, không ép tỷ lệ mesh:
 
@@ -155,6 +160,52 @@ Tạo tập dữ liệu thật từ nhãn đã kiểm tra. Chia theo **phiên/v�
 ```
 
 Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì hệ thống dùng XLA/nhãn tay. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
+
+## Dữ liệu kính công khai và kiểm chứng vật mới
+
+Chỉ tải **dữ liệu/nhãn/hiệu chuẩn**; không tải model của nhà phát hành:
+
+| Nguồn chính thức | Phù hợp với dự án | Giới hạn |
+|---|---|---|
+| [TransCG](https://graspnet.net/transcg) | RGB-D D435, raw/GT depth, mask, object pose, nội tại và mesh chuẩn | Pose cần kiểm tra nhất quán; nhiều ảnh có vật bị cắt ở mép. Giữ license [CC BY-NC-SA 4.0](https://github.com/Galaxies99/TransCG) |
+| [ClearGrasp](https://sites.google.com/view/cleargrasp/data) | Dữ liệu tổng hợp và ảnh kính thật với depth/mask chuẩn; tập mẫu D435 nhỏ có sẵn | Bốn mẫu được nhập ở đây không có pose camera chung đã xác nhận; chỉ đánh giá phân đoạn/depth |
+| [Syn-TODD / MVTrans](https://ac-rad.github.io/MVTrans/) | Dữ liệu tổng hợp nhiều góc có hiệu chuẩn, phù hợp mở rộng huấn luyện | Chưa có bộ nhập tự động; cần kiểm tra metadata và điều khoản của bản phát hành |
+| [Trans10K](https://github.com/xieenze/Segment_Transparent_Objects) | Ảnh kính thật có nhãn phân đoạn | Không phải lượt quét RGB-D nhiều góc đã hiệu chuẩn |
+
+```bash
+.venv/bin/python project.py data-sources
+.venv/bin/python project.py fetch-data transcg --scenes 6 7 10 --views 20 --out data/public/transcg_subset
+.venv/bin/python project.py fetch-data cleargrasp --out data/public/cleargrasp_samples
+.venv/bin/python project.py import-data transcg data/public/transcg_subset --scene 6 --out data/datasets/transcg_scene6_train
+.venv/bin/python project.py import-data transcg data/public/transcg_subset --scene 10 --out data/datasets/transcg_scene10_validation
+.venv/bin/python project.py import-data transcg data/public/transcg_subset --scene 7 --out data/datasets/transcg_scene7_test
+.venv/bin/python project.py import-data cleargrasp data/public/cleargrasp_samples --out data/datasets/cleargrasp_validation
+.venv/bin/python project.py dataset --train-scenes data/datasets/transcg_scene6_train \
+  --validation-scenes data/datasets/transcg_scene10_validation --out data/datasets/transcg_mask_pilot
+.venv/bin/python project.py train --dataset data/datasets/transcg_mask_pilot --device cuda \
+  --epochs 60 --out models/public_pilot/glassmask_transcg.pt
+.venv/bin/python project.py evaluate-mask data/datasets/transcg_scene7_test \
+  --checkpoint models/public_pilot/glassmask_transcg.pt --device cuda --out outputs/transcg_mask_test.json
+```
+
+Downloader đọc từng vùng byte ZIP, dừng nếu máy chủ không hỗ trợ Range; giới hạn 384 MiB cho archive cảnh và 128 MiB cho archive thông tin mỗi lần. Không tải nguyên gói cảnh khoảng 14 GB. `provenance.json` lưu URL, split, danh sách file và SHA256; chạy lại kiểm CRC dữ liệu đã có và không ghi đè file khác nguồn. Tập con ba cảnh trên có **60 ảnh tải về** và 9 vật vật lý không trùng giữa train/validation/test; importer loại một số pose không nhất quán nên số ảnh đủ điều kiện ghép 3D ít hơn. Dữ liệu, checkpoint và kết quả đều nằm ngoài Git.
+
+Nhãn nhà phát hành ghi `dataset_ground_truth`, không giả thành nhãn người dùng đã sửa. Bộ tạo dataset chặn official test/validation đưa vào train và chặn trùng object ID giữa các phần công khai. Scene 10 thuộc official train nhưng được giữ riêng cho validation của thí nghiệm nhỏ; scene 7 thuộc official test, không chọn checkpoint/ngưỡng bằng nó. Bộ con này không đại diện cho toàn bộ benchmark TransCG.
+
+Pose camera được suy từ các pose của **vật bất động** do nhà phát hành cung cấp, yêu cầu nhiều vật xác nhận cùng chuyển động; không đặt một quỹ đạo camera giả theo số thứ tự ảnh. Mesh `reference.ply` và `ground_truth_depth_m/` chỉ dùng chấm điểm, không phải đầu vào ObjectSDF. Dùng `--masks-dir <dataset>/labels` tường minh để kiểm tra **riêng hình học bằng GT mask**. Những góc GT bị cắt ở mép chỉ được chấp nhận khi có cờ calibrated partial-view; phần ngoài ảnh là chưa quan sát, không phải nền. Ảnh chụp thông thường vẫn bị báo thiếu góc khi vật chạm mép.
+
+```bash
+.venv/bin/python project.py reconstruct data/datasets/transcg_scene6_train --device cuda \
+  --masks-dir data/datasets/transcg_scene6_train/labels --out outputs/transcg_geometry
+.venv/bin/python project.py evaluate --mesh outputs/transcg_geometry/mesh.ply \
+  --reference data/datasets/transcg_scene6_train/reference.ply --out outputs/transcg_geometry/surface_mm.json
+.venv/bin/python project.py benchmark --device cuda --iterations 600 --grid 32 \
+  --image-size 160 --views 20 --out outputs/shape_benchmark
+```
+
+Benchmark tự sinh gồm chai, bát rỗng, vòng có lỗ, khối bất đối xứng và hai vật rời; dùng GT mask/pose để tách lỗi hình học khỏi lỗi phân đoạn. Một lượt thử có IoU bát khoảng 0,973 nhưng sai số bề mặt trung bình khoảng 5,03 mm và p95 khoảng 27,13 mm do hốc trong chưa được quan sát đủ. Đây là ca chưa đạt, không được che bằng số IoU. Ảnh/depth mô phỏng không tương đương kính thật. Mô hình phân đoạn thử từ tập con nhỏ cũng chưa được tự đăng ký làm model chung; cần dữ liệu đa dạng và kết quả test độc lập trước khi sử dụng tự động cho vật bất kỳ.
+
+Trong thử nghiệm nhỏ trên máy dự án, GlassMaskNet học ngẫu nhiên với 18 ảnh scene 6, chọn checkpoint bằng 19 ảnh scene 10 (60 epoch, ảnh 192). Đánh giá ở độ phân giải ảnh gốc cho IoU trung bình **0,790 trên 7 góc scene 7** và **0,131 trên 4 mẫu ClearGrasp**, không cập nhật trọng số/ngưỡng khi test. Kết quả ClearGrasp cho thấy lỗi nền thừa còn nặng khi đổi miền ảnh. Thử hình học riêng scene 6 với **GT mask/pose**, raw depth D435, 600 bước và lưới 32 cho sai số bề mặt đối xứng trung bình **7,53 mm**, p95 **26,22 mm**, không ICP hoặc scale theo CAD. Những kết quả này chưa đạt mục tiêu tái tạo gần vật thật cho vật bất kỳ. Các lệnh trên dùng cấu hình mặc định khi chạy; ghi `settings` trong báo cáo để so sánh đúng điều kiện.
 
 ## Giảm nền thừa bằng nhãn thật của chính phiên
 

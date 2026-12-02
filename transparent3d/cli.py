@@ -32,6 +32,9 @@ def parser():
     source.add_argument('--dataset', type=Path, help='color/, labels.json, split.json do nhóm tạo')
     train.add_argument('--out', type=Path, default=ROOT/'models/glassmask.pt')
     train.add_argument('--epochs', type=int); train.add_argument('--batch-size', type=int)
+    mask_eval=sub.add_parser('evaluate-mask',help='Đánh giá checkpoint riêng trên nhãn validation/test, không cập nhật model')
+    mask_eval.add_argument('dataset',type=Path);mask_eval.add_argument('--checkpoint',type=Path,required=True)
+    mask_eval.add_argument('--out',type=Path,required=True)
     adapt=sub.add_parser('learn-scene',help='Học model riêng từ ≥6 nhãn đã kiểm tra trong một phiên')
     adapt.add_argument('scene',type=Path);adapt.add_argument('--steps',type=int,default=800)
     adapt.add_argument('--image-size',type=int,default=192);adapt.add_argument('--batch-size',type=int,default=8)
@@ -39,6 +42,13 @@ def parser():
     dataset.add_argument('--train-scenes', nargs='+', type=Path, required=True)
     dataset.add_argument('--validation-scenes', nargs='+', type=Path, required=True)
     dataset.add_argument('--out', type=Path, required=True)
+    sources=sub.add_parser('data-sources',help='Nguồn dữ liệu công khai chính thức; không tải checkpoint')
+    fetch=sub.add_parser('fetch-data',help='Tải tập con dữ liệu từ nhà phát hành, lưu nguồn và SHA256')
+    fetch.add_argument('dataset',choices=['transcg','cleargrasp']);fetch.add_argument('--out',type=Path,required=True)
+    fetch.add_argument('--scenes',type=int,nargs='+',default=[6,7]);fetch.add_argument('--views',type=int,default=20)
+    importer=sub.add_parser('import-data',help='Nhập dữ liệu công khai, giữ split và phân biệt GT với đầu vào')
+    importer.add_argument('dataset',choices=['transcg','cleargrasp']);importer.add_argument('source',type=Path)
+    importer.add_argument('--scene',type=int);importer.add_argument('--out',type=Path,required=True)
     reconstruct = sub.add_parser('reconstruct', help='Tự học ObjectSDF từ RGB/mask và pose đã hiệu chuẩn')
     reconstruct.add_argument('scene', type=Path); reconstruct.add_argument('--out', type=Path, required=True)
     reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
@@ -47,6 +57,11 @@ def parser():
     demo = sub.add_parser('demo', help='Tự tạo ảnh, mask chuẩn và hai vật để kiểm tra toàn quy trình')
     demo.add_argument('--out', type=Path, default=ROOT/'outputs/demo')
     demo.add_argument('--gt-masks', action='store_true', help='Chỉ kiểm tra hình học với mask chuẩn; không đánh giá phân đoạn')
+    benchmark=sub.add_parser('benchmark',help='Kiểm chứng nhiều hình dạng bằng mesh chuẩn tự sinh và depth xuyên thấu giả lập')
+    benchmark.add_argument('--out',type=Path,default=ROOT/'outputs/benchmark')
+    benchmark.add_argument('--iterations',type=int,default=600);benchmark.add_argument('--grid',type=int,default=32)
+    benchmark.add_argument('--image-size',type=int,default=160);benchmark.add_argument('--views',type=int,default=20)
+    benchmark.add_argument('--shapes',nargs='+',choices=['bottle','bowl','ring','asymmetric','multiple'])
     export = sub.add_parser('export', help='Trích mesh ở lưới mới từ ObjectSDF của nhóm đã huấn luyện')
     export.add_argument('checkpoint', type=Path); export.add_argument('--resolution', type=int, help='Mặc định giữ lưới đã huấn luyện')
     export.add_argument('--out', type=Path, required=True)
@@ -56,14 +71,14 @@ def parser():
     reference.add_argument('--reference', type=Path)
     reference.add_argument('--height-mm', type=float, help='Chiều cao thật theo mm; chỉ kiểm tra extent theo world z, không scale mesh')
     evaluate.add_argument('--out', type=Path, required=True)
-    for command in (doctor, studio, train, adapt, reconstruct, demo, export):
+    for command in (doctor, studio, train, adapt, reconstruct, demo, export,benchmark,mask_eval):
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
         command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
         command.add_argument('--holdout-stride', type=int)
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate):
+    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     return p
 
@@ -81,10 +96,33 @@ def main(argv=None):
         from transparent3d.scene import write_json
         config = load_config(args.config)
         device_name = getattr(args, 'device', None) or config['device']
+        if args.command=='data-sources':
+            from transparent3d.public_data import CATALOG
+            print(json.dumps(CATALOG,indent=2,ensure_ascii=False));return 0
+        if args.command=='evaluate-mask':
+            from transparent3d.training import evaluate_mask_model
+            result=evaluate_mask_model(args.dataset,args.checkpoint,device_name,args.out)
+            print(json.dumps({k:v for k,v in result.items() if k!='per_view'},indent=2));return 0
+        if args.command=='fetch-data':
+            from transparent3d.public_data import fetch_cleargrasp_samples,fetch_transcg_subset
+            progress=lambda *values:print('Download:',*values,flush=True)
+            result=(fetch_cleargrasp_samples(args.out,progress) if args.dataset=='cleargrasp' else
+                    fetch_transcg_subset(args.out,args.scenes,args.views,progress))
+            print(json.dumps({k:v for k,v in result.items() if k!='files'},indent=2));return 0
+        if args.command=='import-data':
+            from transparent3d.dataset_import import import_cleargrasp,import_transcg
+            if args.dataset=='transcg' and args.scene is None:raise ValueError('Nhập TransCG cần --scene.')
+            result=(import_cleargrasp(args.source,args.out) if args.dataset=='cleargrasp' else import_transcg(args.source,args.scene,args.out))
+            print(json.dumps(result,indent=2));return 0
         if args.command == 'studio':
             config['device'] = device_name
             from transparent3d.studio import launch
             return launch(config)
+        if args.command=='benchmark':
+            from transparent3d.benchmark import run_benchmark
+            result=run_benchmark(args.out,config,device_name,args.iterations,args.grid,args.image_size,args.views,args.shapes,
+                progress=lambda name,i,n:print(f'{name}: {i}/{n}',flush=True))
+            print(json.dumps(result,indent=2));return 0
         if args.command == 'doctor':
             import torch
             from transparent3d.rendering import soft_silhouette
@@ -171,6 +209,10 @@ def main(argv=None):
             from transparent3d.pose_refinement import prepare_scene_poses
             pose_file,_=prepare_scene_poses(path,args.out/'pose_refinement',config,checkpoint,
                 progress=lambda i,n,phase:print(f'Pose {phase}: {i}/{n}',flush=True))
+            if args.command=='reconstruct' and masks is None:
+                from transparent3d.annotations import predict_session
+                predict_session(path,config,checkpoint,device_name,pose_file=pose_file,
+                    progress=lambda i,n,name:print(f'Phân đoạn {i}/{n}',flush=True))
             scene = load_scene(path, config, masks, checkpoint, device_name, args.out,pose_file=pose_file)
             mesh, report = reconstruct(scene, FitConfig.from_dict(options), device_name, args.out,
                                        progress=lambda step, total, score: print(f'{step}/{total} · training IoU {score:.3f}', flush=True))

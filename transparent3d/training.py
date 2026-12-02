@@ -1,4 +1,4 @@
-"""Train our own GlassMaskNet from random weights on explicit manual/synthetic labels."""
+"""Train our own GlassMaskNet from random weights on documented ground truth."""
 from pathlib import Path
 import csv
 import hashlib
@@ -15,6 +15,20 @@ from transparent3d.segmentation import feature_tensor, roi_bounds
 from transparent3d.scene import read_json, write_json
 
 
+def verified_label(annotation, partition=None):
+    source=annotation.get('source')
+    if source=='manual':return annotation.get('human_reviewed') is True
+    if source=='synthetic_ground_truth':return True
+    if source=='dataset_ground_truth':
+        if not annotation.get('official_annotation') or not annotation.get('dataset_id'):return False
+        original=annotation.get('official_partition')
+        if original not in ('train','test','validation'):return False
+        if partition=='train' and original!='train':
+            raise ValueError('Không đưa nhãn test/validation chính thức vào huấn luyện.')
+        return True
+    return False
+
+
 def build_training_dataset(training_scenes, validation_scenes, output):
     """Merge reviewed labels with an explicit split by scene, never random frames."""
     training_scenes = [Path(p).resolve() for p in training_scenes]
@@ -24,12 +38,17 @@ def build_training_dataset(training_scenes, validation_scenes, output):
     output = Path(output)
     if (output/'labels.json').exists():
         raise ValueError('Dataset đích đã tồn tại; chọn thư mục mới để không ghi đè nhãn.')
-    rows = []; seen = {}; split = {'train': [], 'validation': []}
+    rows = []; seen = {}; split = {'train': [], 'validation': []}; objects={'train':set(),'validation':set()}
     for partition, scenes in (('train', training_scenes), ('validation', validation_scenes)):
         for index, scene in enumerate(scenes):
             labels = read_json(scene/'labels.json')
+            provenance=read_json(scene/'dataset_provenance.json') if (scene/'dataset_provenance.json').exists() else {}
+            if provenance:
+                if partition=='train' and (provenance.get('role')=='evaluation_only' or provenance.get('official_partition')!='train'):
+                    raise ValueError('Scene công khai dành cho test/validation không được đưa vào train.')
+                objects[partition].update((provenance.get('dataset_id'),str(i)) for i in provenance.get('object_ids',[]))
             for stem, annotation in labels.items():
-                if annotation.get('source') != 'manual' or not annotation.get('human_reviewed'):
+                if not verified_label(annotation,partition):
                     continue
                 image = scene/'color'/f'{stem}.png'; mask = scene/annotation['path']
                 if not image.is_file() or not mask.is_file():
@@ -44,15 +63,16 @@ def build_training_dataset(training_scenes, validation_scenes, output):
                     continue
                 seen[digest] = partition
                 name = f'{partition}_{index:02d}_{stem}'
-                rows.append((name, image, mask, scene)); split[partition].append(name)
+                rows.append((name, image, mask, scene,annotation)); split[partition].append(name)
+    if objects['train']&objects['validation']:
+        raise ValueError('Vật thể vật lý của dataset công khai trùng giữa train và validation.')
     if not split['train'] or not split['validation']:
-        raise ValueError('Mỗi phần cần ít nhất một nhãn manual đã được người dùng kiểm tra.')
+        raise ValueError('Mỗi phần cần nhãn đã kiểm tra hoặc ground truth có nguồn gốc chính thức.')
     (output/'color').mkdir(parents=True, exist_ok=True); (output/'labels').mkdir(exist_ok=True)
     annotations = {}
-    for name, image, mask, scene in rows:
+    for name, image, mask, scene,annotation in rows:
         shutil.copy2(image, output/'color'/f'{name}.png'); shutil.copy2(mask, output/'labels'/f'{name}.png')
-        annotations[name] = {'source': 'manual', 'path': f'labels/{name}.png', 'human_reviewed': True,
-                             'origin_scene': str(scene), 'pretrained_weights_used': False}
+        annotations[name] = dict(annotation,path=f'labels/{name}.png',origin_scene=str(scene),pretrained_weights_used=False)
         background = scene/'background'/image.name
         # A global empty image is invalid after moving the camera.
         # Dataset assembly only copies explicitly paired per-view backgrounds.
@@ -63,12 +83,15 @@ def build_training_dataset(training_scenes, validation_scenes, output):
         if roi.is_file():
             (output/'roi').mkdir(exist_ok=True); shutil.copy2(roi,output/'roi'/f'{name}.png')
     write_json(output/'labels.json', annotations); write_json(output/'split.json', split)
-    return {'train_images': len(split['train']), 'validation_images': len(split['validation']),
+    report={'train_images': len(split['train']), 'validation_images': len(split['validation']),
+            'object_ids':{k:sorted(v) for k,v in objects.items()},'publisher_test_used_for_model_selection':any(
+                a.get('official_partition')=='test' for name,_,_,_,a in rows if name in split['validation']),
             'note': 'Hold out different physical objects/scenes to test generalization.'}
+    write_json(output/'assembly.json',report);return report
 
 
 class SegmentationData(Dataset):
-    def __init__(self, size, count=0, seed_offset=0, directory=None, names=None):
+    def __init__(self, size, count=0, seed_offset=0, directory=None, names=None, partition=None):
         self.size, self.count, self.seed_offset = size, count, seed_offset
         self.directory = Path(directory) if directory else None
         self.names = names
@@ -77,8 +100,8 @@ class SegmentationData(Dataset):
             self.labels = read_json(self.directory/'labels.json')
             self.names = list(names if names is not None else self.labels)
             for name in self.names:
-                if self.labels[name].get('source') not in ('manual', 'synthetic_ground_truth'):
-                    raise ValueError('Huấn luyện chỉ nhận nhãn manual hoặc synthetic_ground_truth; không tự dùng mask từ model cũ.')
+                if not verified_label(self.labels[name],partition):
+                    raise ValueError('Chỉ nhận nhãn đã kiểm tra hoặc ground truth có nguồn gốc; không học từ dự đoán.')
 
     def __len__(self):
         return len(self.names) if self.directory else self.count
@@ -143,9 +166,9 @@ def train_mask_model(output, config, device_name, synthetic_count=None, dataset=
         split = read_json(path/'split.json')
         if set(split['train']) & set(split['validation']):
             raise ValueError('Train và validation không được trùng ảnh.')
-        training = SegmentationData(size, directory=path, names=split['train'])
-        validation = SegmentationData(size, directory=path, names=split['validation'])
-        data_origin = 'explicit_user_labels_and_split_no_claim_of_scene_independence'
+        training = SegmentationData(size, directory=path, names=split['train'],partition='train')
+        validation = SegmentationData(size, directory=path, names=split['validation'],partition='validation')
+        data_origin = 'explicit_verified_labels_and_split_no_claim_of_scene_independence'
     else:
         raise ValueError('Chọn dataset gán nhãn hoặc synthetic_count tường minh.')
     if not len(training) or not len(validation):
@@ -194,3 +217,30 @@ def train_mask_model(output, config, device_name, synthetic_count=None, dataset=
               'training_samples': len(training), 'validation_samples': len(validation), 'settings': config}
     write_json(output.with_suffix('.json'), report)
     return report
+
+
+def evaluate_mask_model(directory,checkpoint,device_name,output):
+    """Native-image scores on the explicitly declared validation/test partition."""
+    from transparent3d.segmentation import LearnedSegmenter
+    directory=Path(directory);output=Path(output);device=select_device(device_name)
+    labels=read_json(directory/'labels.json');split=read_json(directory/'split.json')
+    names=split.get('validation',[])
+    if not names:raise ValueError('Dataset không có phần validation/test tường minh.')
+    predictor=LearnedSegmenter(checkpoint,device);rows={}
+    for name in names:
+        if not verified_label(labels[name],'validation'):raise ValueError('Không có ground truth đã kiểm tra để đánh giá.')
+        image=cv2.imread(str(directory/'color'/f'{name}.png'));truth=cv2.imread(str(directory/labels[name]['path']),0)
+        if image is None or truth is None:raise ValueError('Thiếu ảnh hoặc ground truth đánh giá.')
+        roi_path=directory/'roi'/f'{name}.png';roi=cv2.imread(str(roi_path),0) if roi_path.exists() else np.full(truth.shape,255,np.uint8)
+        path=directory/'background'/f'{name}.png';background=cv2.imread(str(path)) if path.exists() else None
+        predicted,_=predictor.segment(image,roi,background);predicted=predicted>0;truth=truth>0
+        intersection=int(np.count_nonzero(predicted&truth));union=int(np.count_nonzero(predicted|truth))
+        rows[name]={'iou':intersection/max(1,union),'precision':intersection/max(1,int(predicted.sum())),
+                    'recall':intersection/max(1,int(truth.sum()))}
+    provenance=read_json(directory/'dataset_provenance.json') if (directory/'dataset_provenance.json').exists() else {}
+    report={'checkpoint':str(checkpoint),'checkpoint_sha256':hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
+            'dataset':str(directory),'dataset_provenance':provenance,'samples':len(rows),'per_view':rows,
+            'means':{key:float(np.mean([r[key] for r in rows.values()])) for key in ('iou','precision','recall')},
+            'scope':'Segmentation only; no claim about 3D accuracy or all unseen objects.',
+            'evaluation_did_not_update_weights_or_threshold':True,'pretrained_external_weights_used':False}
+    write_json(output,report);return report

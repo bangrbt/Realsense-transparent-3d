@@ -189,6 +189,10 @@ class ReconstructionThread(QThread):
             pose_file,_=prepare_scene_poses(self.directory,self.output/'pose_refinement',self.config,self.checkpoint,
                 progress=lambda i,n,phase:self.status.emit(20,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
                 cancelled=self.isInterruptionRequested)
+            if pose_file and self.config['segmentation'].get('projected_background',False):
+                refined=predict_session(self.directory,self.config,self.checkpoint,self.device,pose_file=pose_file,
+                    progress=lambda i,n,name:self.status.emit(20,f'Phân đoạn với pose đã hiệu chỉnh {i}/{n}'),cancelled=self.isInterruptionRequested)
+                if refined['cancelled']:raise InterruptedError('Đã dừng phân đoạn đa góc.')
             scene = load_scene(self.directory, self.config, checkpoint=self.checkpoint,
                                device=self.device, artifacts=self.output,pose_file=pose_file)
             result = reconstruct(scene, FitConfig.from_dict(self.config['reconstruction']), self.device, self.output,
@@ -210,6 +214,8 @@ class Studio(QMainWindow):
         self.background_pose = None
         self.box = None; self.label_name = None; self.label_edited = False
         self.tracker = None; self.pose_report = {}; self.origin_evidence = None
+        from transparent3d.acquisition import CapturePolicy
+        self.capture_policy=CapturePolicy(config.get('capture',{}));self.auto_capture_armed=False
         stamp = datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')).strftime('%Y%m%d_%H%M%S')
         self.setWindowTitle('Transparent 3D · Mô hình tự xây · Xử lý ảnh và Thị giác robot'); self.resize(1280, 820)
         main = QWidget(); self.setCentralWidget(main); layout = QHBoxLayout(main)
@@ -276,6 +282,7 @@ class Studio(QMainWindow):
         self.mesh_view = MeshCanvas(); self.tabs.addTab(self.mesh_view, '3 · Mô hình 3D tự học')
         self.timer = QTimer(self); self.timer.timeout.connect(self.update_frame)
         self.shortcut = QShortcut(QKeySequence('Space'), self); self.shortcut.activated.connect(self.capture)
+        self.auto_shortcut=QShortcut(QKeySequence('A'),self);self.auto_shortcut.activated.connect(self.toggle_auto_capture)
 
     def button(self, layout, text, callback):
         button = QPushButton(text); button.clicked.connect(callback); layout.addWidget(button); return button
@@ -287,12 +294,14 @@ class Studio(QMainWindow):
         return any(worker is not None and worker.isRunning() for worker in (self.worker,self.segmentation_worker,self.training_worker))
 
     def pause_capture(self):
+        self.auto_capture_armed=False
         self.timer.stop()
         if self.camera is not None: self.camera.stop(); self.camera = None
         self.frame = None; self.pose = None
         self.statusBar().showMessage('Xử lý phiên ảnh đã lưu · camera đã dừng')
 
     def set_processing(self,active):
+        if active:self.auto_capture_armed=False
         for button in (self.run_button,self.batch_button,self.segment_button,self.save_button,self.learn_button,self.scene_model,*self.edit_buttons):
             button.setEnabled(not active)
         self.annotation.setEnabled(not active)
@@ -314,6 +323,7 @@ class Studio(QMainWindow):
     def connect_camera(self):
         if self.processing(): self.message('Chờ xử lý hoàn tất hoặc bấm Dừng xử lý.'); return
         if self.camera is not None:
+            self.auto_capture_armed=False;self.capture_policy.reset()
             self.timer.stop(); self.camera.stop(); self.camera = None; self.pose = None; self.frame = None; return
         try:
             if self.records and self.pose_mode.currentIndex() == 0:
@@ -377,7 +387,16 @@ class Studio(QMainWindow):
                 cv2.drawContours(overlay,contours,-1,(0,220,255),1)
             self.live.set_image(overlay)
             self.statusBar().showMessage(f"{len(self.records)} view · pose {'hợp lệ' if self.pose is not None else 'chưa có'} · nền: {self.pose_report.get('inliers',0)} inlier · lỗi {self.pose_report.get('reprojection_rms_px',0):.2f} px")
+            if self.auto_capture_armed and self.records and self.pose is not None:
+                if len(self.records)>=self.config.get('capture',{}).get('max_views',80):
+                    self.auto_capture_armed=False;self.message('Đã đủ số góc tự quét. Kiểm tra phủ góc rồi bấm Tái tạo; A để bật lại.')
+                else:
+                    ready,reason=self.capture_policy.consider(self.frame['color'],self.pose,self.frame['host_timestamp_unix'],
+                        [np.asarray(r['T_cam_from_world']) for r in self.records],self.height.value()/100)
+                    if ready:self.capture(automatic=True)
+                    else:self.statusBar().showMessage(f'Tự quét · {len(self.records)} view · {reason} · A: tạm dừng')
         except Exception as exc:
+            self.capture_policy.last=None;self.capture_policy.stable=0
             self.pose = None; self.pose_report = {}
             if self.frame is not None: self.live.set_image(self.frame['color'])
             self.statusBar().showMessage('Không lưu view khi mất pose')
@@ -392,8 +411,20 @@ class Studio(QMainWindow):
         self.background = self.frame['color'].copy(); self.background_pose = self.pose.copy()
         self.message('Đã lấy nền cho góc hiện tại. Đặt lại vật đúng vị trí và giữ camera; nền không dùng lại cho góc khác.')
 
-    def capture(self):
-        try: self.capture_checked()
+    def toggle_auto_capture(self):
+        if self.processing() or self.camera is None or not self.records:
+            self.message('Khởi tạo bàn trống, đặt vật và chụp view đầu bằng Space trước khi bật tự quét.');return
+        self.auto_capture_armed=not self.auto_capture_armed;self.capture_policy.reset()
+        self.message('Đã bật tự quét; di chuyển camera chậm, đổi độ cao. A để tạm dừng.' if self.auto_capture_armed else 'Đã tạm dừng tự quét; Space vẫn chụp từng view.')
+
+    def capture(self,automatic=False):
+        count=len(self.records)
+        try:
+            self.capture_checked()
+            if len(self.records)>count:
+                self.capture_policy.saved(self.frame['host_timestamp_unix'])
+                if not automatic and count==0 and self.config.get('capture',{}).get('auto_after_first_view',False):
+                    self.auto_capture_armed=True;self.message('Đã chụp view đầu và bật tự quét. Giữ vật cố định, di chuyển camera chậm; A để tạm dừng.')
         except (OSError, ValueError, cv2.error) as exc: self.message(str(exc))
 
     def capture_checked(self):
@@ -452,6 +483,7 @@ class Studio(QMainWindow):
                              'host_timestamp_unix':self.frame['host_timestamp_unix'],
                              'pose_quality':copy.deepcopy(self.pose_report),
                              'background_same_view':reference is not None}]
+        pending_records[-1]['user_box_xywh']=list(self.box) if self.box else None
         if self.origin_evidence is not None:
             evidence = directory/'initialization'; evidence.mkdir(exist_ok=True)
             write_image(str(evidence/'empty_table_color.png'),self.origin_evidence['color'])
@@ -472,6 +504,8 @@ class Studio(QMainWindow):
         if self.processing():
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi đổi phiên.'); return
         self.timer.stop()
+        self.auto_capture_armed=False;self.capture_policy.reset()
+        self.clear_scene_checkpoint()
         if self.camera: self.camera.stop(); self.camera = None
         self.records = []; self.frame = None; self.pose = None; self.intrinsics = None
         self.background = None; self.background_pose = None; self.tracker = None; self.origin_evidence = None; self.box = None; self.label_name = None; self.session_directory = None
@@ -489,6 +523,8 @@ class Studio(QMainWindow):
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi mở phiên khác.'); return
         path = QFileDialog.getExistingDirectory(self, 'Mở phiên RGB + pose', str(ROOT/'data/scans'))
         if not path: return
+        self.auto_capture_armed=False;self.capture_policy.reset()
+        if self.session_directory is not None and Path(path).resolve()!=self.session_directory:self.clear_scene_checkpoint()
         try:
             records = read_json(Path(path)/'frames.json'); intrinsics = read_json(Path(path)/'intrinsics.json')
             if self.camera: self.timer.stop(); self.camera.stop(); self.camera = None
@@ -518,6 +554,13 @@ class Studio(QMainWindow):
             result_text=' Tab 3 hiển thị kết quả lần chạy trước; tái tạo lại nếu đã sửa nhãn.' if has_result else ''
             self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu.'+result_text)
         except Exception as exc: self.message(str(exc))
+
+    def clear_scene_checkpoint(self):
+        if not self.checkpoint.text():return
+        try:
+            state=torch.load(self.checkpoint.text(),map_location='cpu',weights_only=True)
+            if 'scene_specific' in state.get('data_origin','') or 'scene_training' in state:self.checkpoint.clear()
+        except (OSError,ValueError,RuntimeError):self.checkpoint.clear()
 
     def refresh_annotation_states(self):
         directory = Path(self.path.text())

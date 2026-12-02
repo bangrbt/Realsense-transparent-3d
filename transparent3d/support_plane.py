@@ -5,8 +5,8 @@ from transparent3d.calibration import unproject
 
 
 def fit_plane(points, expected_normal, threshold=.004, seed=17):
-    points=np.asarray(points,float);expected=np.asarray(expected_normal,float)
-    expected=expected/np.linalg.norm(expected)
+    points=np.asarray(points,float);expected=None if expected_normal is None else np.asarray(expected_normal,float)
+    if expected is not None:expected=expected/np.linalg.norm(expected)
     if len(points)<300:raise ValueError('Thiếu depth nền đục để xác định mặt bàn.')
     rng=np.random.default_rng(seed)
     sample=points[rng.choice(len(points),min(5000,len(points)),replace=False)]
@@ -16,7 +16,7 @@ def fit_plane(points, expected_normal, threshold=.004, seed=17):
         n=np.cross(b-a,c-a);length=np.linalg.norm(n)
         if length<1e-6:continue
         n/=length
-        if abs(n@expected)<np.cos(np.radians(20)):continue
+        if expected is not None and abs(n@expected)<np.cos(np.radians(20)):continue
         inside=np.abs((sample-a)@n)<threshold
         if inside.sum()>best.sum():best=inside
     if best.mean()<.45 or best.sum()<300:raise ValueError('Nền không có mặt bàn phẳng đủ lớn, gần hướng khởi tạo.')
@@ -24,7 +24,7 @@ def fit_plane(points, expected_normal, threshold=.004, seed=17):
         selected=sample[best];center=selected.mean(0)
         _,s,vt=np.linalg.svd(selected-center,full_matrices=False);n=vt[-1]
         if s[1]/np.sqrt(len(selected))<.04:raise ValueError('Depth mặt bàn thiếu phân bố không gian.')
-        if n@expected<0:n=-n
+        if (expected is not None and n@expected<0) or (expected is None and n@center>0):n=-n
         d=-n@center;best=np.abs(sample@n+d)<threshold
     rms=float(np.sqrt(np.mean((sample[best]@n+d)**2)))
     if not .05<d<2 or rms>.003:raise ValueError('Mặt bàn không phù hợp chiều cao/độ phẳng của phiên quét.')

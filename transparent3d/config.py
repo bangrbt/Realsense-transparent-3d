@@ -41,6 +41,9 @@ class FitConfig:
     optimise_estimated_poses: bool = False
     pose_prior_weight: float = .02
     support_plane_weight: float = 0.
+    depth_weight: float = 0.
+    auto_bounds: bool = False
+    hull_initialization_steps: int = 0
 
     def validate(self):
         if not 6 <= self.grid_resolution <= 64 or not 1 <= self.iterations <= 20000:
@@ -49,7 +52,7 @@ class FitConfig:
             raise ValueError('image_size cần 32–1024 và batch_views dương.')
         if not 0 < self.learning_rate <= .03 or not 0 < self.decay_fraction <= 1:
             raise ValueError('Learning rate hoặc thời gian envelope không hợp lệ.')
-        if not self.alpha_start >= self.alpha_end > 0 or min(self.eikonal_weight, self.contour_weight, self.normal_weight, self.pose_prior_weight, self.support_plane_weight) < 0:
+        if not self.alpha_start >= self.alpha_end > 0 or min(self.eikonal_weight, self.contour_weight, self.normal_weight, self.pose_prior_weight, self.support_plane_weight,self.depth_weight) < 0:
             raise ValueError('Envelope và trọng số loss không hợp lệ.')
         if self.holdout_stride != 0 and self.holdout_stride < 3:
             raise ValueError("holdout_stride cần 0 (tắt) hoặc ≥3.")
@@ -61,6 +64,7 @@ class FitConfig:
             raise ValueError('Tham số đa mức/MLP không hợp lệ.')
         if self.optimise_estimated_poses and self.pose_prior_weight<=0:
             raise ValueError('Hiệu chỉnh pose cần prior dương để giữ ràng buộc metric.')
+        if not 0<=self.hull_initialization_steps<=3000:raise ValueError('Số bước khởi tạo hình học phải từ 0 đến 3000.')
         return self
 
     @classmethod

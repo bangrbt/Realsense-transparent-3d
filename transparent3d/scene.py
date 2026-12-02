@@ -21,6 +21,7 @@ class View:
     pose_source: str = 'calibrated'
     pose_quality: dict = field(default_factory=dict)
     sequence_index: int | None = None
+    depth_m: np.ndarray | None = None
 
 
 @dataclass
@@ -85,6 +86,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
     views = []; rejected = {}
+    plane_reference=None;reference_checked=False
     for sequence_index,record in enumerate(records):
         name = record['stem']
         if not record.get('pose_valid', False):
@@ -101,6 +103,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             raise ValueError(f'Thiếu ảnh RGB {name}')
         roi_path = directory/'roi'/f'{name}.png'
         roi = cv2.imread(str(roi_path), 0) if roi_path.is_file() else workspace_roi(image.shape[:2], pose, K, radius, height)
+        if pose_file is not None:roi=workspace_roi(image.shape[:2],pose,K,radius,height)
         if record.get('user_box_xywh'):
             x, y, w, h = map(int, record['user_box_xywh'])
             selected = np.zeros(image.shape[:2], np.uint8)
@@ -109,9 +112,16 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         background_path = directory/'background'/f'{name}.png'
         if not background_path.is_file() and pose_source == 'synthetic_ground_truth': background_path = directory/'background.png'
         background = cv2.imread(str(background_path)) if background_path.is_file() else None
+        background_valid=None
+        if (background is None and checkpoint is None and masks_dir is None and not (name in labels and labels[name].get('source')=='manual')
+                and config['segmentation'].get('projected_background',False)):
+            from transparent3d.background import build_background
+            if not reference_checked:
+                plane_reference=build_background(directory,K,intrinsics,records,config['segmentation']);reference_checked=True
+            if plane_reference is not None:background,background_valid=plane_reference.project(image,pose,roi)
         cached = None
         if masks_dir is None and not (name in labels and labels[name].get('source')=='manual'):
-            cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest))
+            cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest,background_valid))
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
             if not path.is_file():
@@ -125,6 +135,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             mask,provenance = cached
         elif predictor is not None:
             mask, provenance = predictor.segment(image, roi, background)
+        elif background_valid is not None:
+            from transparent3d.background import segment_reference
+            mask,provenance=segment_reference(image,background,background_valid,roi,config['segmentation'])
         else:
             result = classical_segment(image, roi, config['segmentation'], background)
             mask, provenance = result.mask, result.provenance
@@ -137,18 +150,27 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if mask is None or mask.shape != image.shape[:2]:
             raise ValueError(f'Mask {name} không khớp ảnh RGB.')
         mask = np.uint8(mask > 0)
+        depth=None
+        if config.get('reconstruction',{}).get('depth_weight',0)>0 and (directory/'depth_raw'/f'{name}.png').is_file():
+            depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
+            if depth is None or depth.shape!=mask.shape:raise ValueError(f'Depth {name} không khớp RGB.')
+            depth=depth.astype(np.float32)*float(intrinsics.get('depth_scale',.001))
         distortion = np.asarray(intrinsics.get('coeffs', [0.]*5), np.float64)
         if np.any(distortion):
             h, w = mask.shape
             mx, my = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_32FC1)
             mask = cv2.remap(mask, mx, my, cv2.INTER_NEAREST)
             image = cv2.remap(image, mx, my, cv2.INTER_LINEAR)
+            if depth is not None:depth=cv2.remap(depth,mx,my,cv2.INTER_NEAREST)
         if mask.sum() < config['segmentation'].get('min_area', 100):
             rejected[name] = 'Mask quá nhỏ; kiểm tra ảnh đặc trưng hoặc gán nhãn thủ công'; continue
-        if any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1])):
-            rejected[name] = 'Vật chạm mép ảnh'; continue
+        partial=any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1]))
+        if partial:
+            if masks_dir is not None and record.get('allow_partial_silhouette') is True and pose_source=='calibrated':
+                provenance['partial_image_silhouette']=True
+            else:rejected[name] = 'Vật chạm mép ảnh'; continue
         provenance['mask_sha256'] = hashlib.sha256(mask.tobytes()).hexdigest()
-        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index)))
+        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index),depth))
     if artifacts:
         write_json(Path(artifacts)/'input_rejections.json', rejected)
     if len(views) < 3:

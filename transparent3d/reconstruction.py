@@ -108,10 +108,16 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     training,heldout=geometry_view_split(scene.views,config.holdout_stride)
     if len(training) < 3:
         raise ValueError('Ít hơn ba hướng camera độc lập, không thể tối ưu đa góc.')
+    from transparent3d.depth_constraints import reliable_depth,surface_depth_loss
+    depth_evidence=reliable_depth(scene,training,cancelled=cancelled) if config.depth_weight else None
     center = np.array([0.,0.,scene.height*.5],np.float32)
     scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
     if config.workspace_bounds:
         scale=np.array([scene.radius*1.4,scene.radius*1.4,scene.height*.7],np.float32)
+    bounds_report={}
+    if config.auto_bounds:
+        from transparent3d.volume import fit_volume
+        center,scale,bounds_report=fit_volume(scene,training,center,scale,device,cancelled)
     bounds = (center,scale*(1+.4/config.grid_resolution)) if config.crop_to_volume else None
     views = [training_view(scene.views[i],scene.K,config.image_size,device,bounds) for i in training]
     grid = Tetrahedra(config.grid_resolution, device)
@@ -121,6 +127,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
     center_t = torch.tensor(center, device=device)
     scale_t=torch.as_tensor(scale,device=device,dtype=torch.float32)
+    from transparent3d.initialization import initialize_hull
+    initialization=initialize_hull(model,grid,scene,training,center_t,scale_t,config.hull_initialization_steps,
+        config.seed,cancelled,progress=lambda i,n:progress(0,config.iterations,0.) if progress else None)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     pose_model=None;pose_optimizer=None;best_pose_state=None
     eligible_poses=all(v.pose_source in ('rgbd_background_estimated','rgbd_background_pose_graph_estimated') for v in scene.views)
@@ -194,13 +203,19 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         pose_loss=pose_model.regularizer() if fit_poses else world.sum()*0
         below=torch.relu(-world[:,2]-.001)
         plane_loss=(below/.005).square().sum()/(below>0).sum().clamp_min(1)+torch.relu((world[:,2].min()-.002)/.01).square()
+        depth_loss=world.sum()*0
+        if depth_evidence is not None and len(depth_evidence.view_ids):
+            ids=rng.choice(len(depth_evidence.view_ids),min(256,len(depth_evidence.view_ids)),replace=False)
+            points=depth_evidence.world_points(scene,pose_model if fit_poses else None,device,ids)
+            depth_loss=surface_depth_loss(model,points,center_t,scale_t)
         total_value=(mask_value+config.contour_weight*contour_value+config.eikonal_weight*float(regularizer.detach())
                      +config.normal_weight*float(normal_loss.detach())+config.pose_prior_weight*float(pose_loss.detach())
-                     +config.support_plane_weight*float(plane_loss.detach()))
+                     +config.support_plane_weight*float(plane_loss.detach())+config.depth_weight*float(depth_loss.detach()))
         if not np.isfinite(total_value): raise ValueError('Loss không hữu hạn. Kiểm tra dữ liệu và learning_rate.')
         # Each renderer graph is freed before the next view. Backpropagate the
         # accumulated vector-Jacobian product through the shared field once.
-        proxy=(world*world_gradient).sum()+config.eikonal_weight*regularizer+config.normal_weight*normal_loss+config.support_plane_weight*plane_loss
+        proxy=((world*world_gradient).sum()+config.eikonal_weight*regularizer+config.normal_weight*normal_loss
+               +config.support_plane_weight*plane_loss+config.depth_weight*depth_loss)
         if fit_poses:
             proxy=proxy+(pose_model.offsets*pose_gradient).sum()+config.pose_prior_weight*pose_loss
             pose_optimizer.zero_grad(set_to_none=True)
@@ -215,7 +230,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                             'total': total_value, 'mask': mask_value,
                             'eikonal': float(regularizer.detach()), 'contour': contour_value,
                             'normal_consistency':float(normal_loss.detach()),'pose_prior':float(pose_loss.detach()),
-                            'support_plane':float(plane_loss.detach())})
+                            'support_plane':float(plane_loss.detach()),'validated_depth':float(depth_loss.detach())})
     if best_state is not None:
         model.load_state_dict(best_state)
         if best_pose_state is not None:
@@ -227,6 +242,10 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     vertices = (precise*scale_t.double()+center_t.double()).cpu().numpy()
     mesh = make_mesh(vertices, triangles.cpu().numpy())
     mesh,mesh_cleanup=clean_surface(mesh)
+    if depth_evidence is not None and len(depth_evidence.view_ids):
+        points=depth_evidence.world_points(scene,pose_model,device).detach().cpu().numpy()
+        cloud=o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points));cloud.paint_uniform_color([.2,.8,.3])
+        o3d.io.write_point_cloud(str(directory/'validated_depth_points.ply'),cloud)
     if not mesh.has_triangles():
         raise ValueError('Mesh xuất rỗng.')
     pose_corrections={'requested':bool(config.optimise_estimated_poses),'applied':False,
@@ -251,6 +270,11 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         scene=copy.copy(scene);scene.views=evaluation_views
         write_json(directory/'optimized_frames.json',records)
         write_json(directory/'pose_corrections.json',pose_corrections)
+    from transparent3d.evidence import surface_evidence
+    trusted_points=(depth_evidence.world_points(scene,None,device).detach().cpu().numpy()
+                    if depth_evidence is not None and len(depth_evidence.view_ids) else None)
+    evidence_mesh,evidence_report=surface_evidence(mesh,scene,trusted_points)
+    o3d.io.write_triangle_mesh(str(directory/'surface_evidence.ply'),evidence_mesh)
     masks = list(raycast_silhouettes(mesh, [(v.mask.shape, v.pose) for v in scene.views], scene.K))
     per_view = {}
     for view, predicted in zip(scene.views, masks):
@@ -289,6 +313,12 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'pose_refinement':scene.pose_refinement,
               'joint_pose_corrections':pose_corrections,
               'mesh_cleanup':mesh_cleanup,
+              'volume_estimation':bounds_report,
+              'initialization':initialization,
+              'surface_evidence':evidence_report,
+              'depth_evidence':depth_evidence.report if depth_evidence is not None else {'status':'disabled'},
+              'observability':{'scope':'silhouette_exterior_and_validated_depth_patches' if depth_evidence is not None and len(depth_evidence.view_ids) else 'silhouette_exterior',
+                               'hidden_cavities_and_wall_thickness_verified':False,'unseen_real_object_generalization_verified':False},
               'input_pose_sources':input_pose_sources,
               'model': 'ObjectSDF_from_random_initialization', 'device': str(device),
               'pretrained_weights_used': False, 'renderer': 'own_torch_edge_distance_surrogate',
@@ -300,7 +330,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                                          'Optional object-normalised mask loss, multiresolution grid and anisotropic workspace bounds',
                                          'Optional adjacent-face normal regularisation to limit unsupported surface folds',
                                          'Optional bounded joint correction of handheld poses with metric/temporal priors',
-                                         'Opaque support-plane registration, locked tilt/height and table contact/nonpenetration constraints'],
+                                         'Opaque support-plane registration, locked tilt/height and table contact/nonpenetration constraints',
+                                         'Optional training-only silhouette volume bounds and consistent RGB-D surface samples'],
               'selected_iteration':best_iteration if best_iteration is not None else config.iterations,
               'mesh_grid_resolution':grid_resolution,'grid_cell_mm':(np.broadcast_to(scale,(3,))*2/grid_resolution*1000).tolist(),
               'iterations': config.iterations, 'elapsed_seconds': round(time.perf_counter()-started, 3),
@@ -323,6 +354,16 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'note': 'Training silhouette IoU is not metric accuracy. Inner cavities and thickness are not observed.'}
     report['quality']=reconstruction_quality(per_view,report['workspace_edge_touched'],report['contains_estimated_poses'],
         report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None)
+    if bounds_report.get('search_boundary_touched'):
+        report['quality']['status']='needs_review';report['quality']['reasons'].append('Vật chạm biên vùng tìm kiếm ban đầu; cần tăng vùng quét và chụp lại phần thiếu.')
+    uncertain=[v.name for v in scene.views if v.provenance.get('ambiguous_interiors')]
+    if uncertain:
+        report['quality']['status']='needs_review'
+        report['quality']['reasons'].append('Phân đoạn còn vùng kính/lỗ xuyên chưa xác minh; kiểm tra nhãn các góc được liệt kê.')
+        report['quality']['ambiguous_topology_views']=uncertain
+    if evidence_report['prior_only_area_fraction']>.35:
+        report['quality']['status']='needs_review'
+        report['quality']['reasons'].append('Trên 35% diện tích bề mặt còn thiếu ràng buộc quan sát; bổ sung góc nhìn và kiểm tra các mặt suy đoán.')
     write_json(directory/'report.json', report)
     _plot_history(directory, history, iou_history)
     return mesh, report
@@ -333,7 +374,7 @@ def _plot_history(directory, history, iou_history):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     figure = Figure(figsize=(11, 3.5), constrained_layout=True); FigureCanvasAgg(figure)
     losses, alpha, iou = figure.subplots(1, 3)
-    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior'):
+    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior','support_plane','validated_depth'):
         if any(row.get(key,0) for row in history):
             losses.plot([v['iteration'] for v in history], [v.get(key,0) for v in history], label=key)
     losses.legend(); losses.set(xlabel='Step', ylabel='Raw loss terms')

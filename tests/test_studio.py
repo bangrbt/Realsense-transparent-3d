@@ -46,6 +46,14 @@ class StudioTests(unittest.TestCase):
         self.assertIsNone(self.window.session_directory)
         self.assertEqual((self.root/'saved.txt').read_text(), 'keep')
 
+    def test_new_session_clears_scene_specific_checkpoint_but_preserves_generic_model(self):
+        path=self.root/'own.pt'
+        torch.save({'data_origin':'scene_specific_own_labels'},path);self.window.checkpoint.setText(str(path))
+        self.window.auto_capture_armed=True;self.window.new_session()
+        self.assertEqual(self.window.checkpoint.text(),'');self.assertFalse(self.window.auto_capture_armed)
+        torch.save({'data_origin':'explicit_public_training_ground_truth'},path);self.window.checkpoint.setText(str(path))
+        self.window.new_session();self.assertEqual(self.window.checkpoint.text(),str(path))
+
     def test_foreground_and_background_brush_use_image_coordinates(self):
         canvas = ImageCanvas(); canvas.resize(400, 300)
         canvas.set_image(np.zeros((60, 80, 3), np.uint8)); canvas.mode = 'fg'
@@ -77,6 +85,7 @@ class StudioTests(unittest.TestCase):
         self.window.background_pose = orbit_pose(1.)
         self.window.capture()
         self.assertEqual(len(self.window.records),1)
+        self.assertTrue(self.window.auto_capture_armed)
         self.assertEqual(self.window.records[0]['pose_source'],'rgbd_background_estimated')
         self.assertFalse(self.window.records[0]['background_same_view'])
         self.assertFalse((self.root/'background.png').exists())
@@ -87,6 +96,11 @@ class StudioTests(unittest.TestCase):
         self.window.pose = orbit_pose(1.)
         self.window.capture()
         self.assertEqual(len(self.window.records),1)
+        self.window.auto_capture_armed=False
+        self.window.frame['host_timestamp_unix']=time.time();self.window.frame['frame_number']=3
+        self.window.capture()
+        self.assertEqual(len(self.window.records),2)
+        self.assertFalse(self.window.auto_capture_armed)  # Space does not undo a later pause.
 
     def test_tracking_failure_clears_pose_and_never_saves_previous_frame_pose(self):
         import time
