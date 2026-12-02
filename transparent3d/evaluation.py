@@ -3,12 +3,49 @@ import numpy as np
 import open3d as o3d
 
 
+def height_metrics(mesh, measured_height_mm):
+    """Independent scalar check in the table's world +z; never rescale geometry."""
+    measured=float(measured_height_mm)
+    vertices=np.asarray(mesh.vertices)
+    if not np.isfinite(measured) or measured<=0 or not len(vertices) or not np.isfinite(vertices).all():
+        raise ValueError('Cần mesh hữu hạn và chiều cao đo thật dương, theo mm.')
+    height=float(np.ptp(vertices[:,2])*1000)
+    error=height-measured
+    return {'measured_height_mm':measured,'mesh_height_world_z_mm':height,
+            'signed_height_error_mm':error,'absolute_height_error_mm':abs(error),
+            'relative_height_error_percent':100*abs(error)/measured,
+            'geometry_rescaled':False,'registration':'none_table_world_z_required',
+            'scope':'One physical dimension only; does not validate diameter, detailed surface or hidden cavities.'}
+
+
 def make_mesh(vertices, faces):
     mesh = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(np.asarray(vertices, np.float64)),
                                     o3d.utility.Vector3iVector(np.asarray(faces, np.int32)))
     mesh.remove_degenerate_triangles(); mesh.remove_duplicated_triangles(); mesh.remove_unreferenced_vertices()
     mesh.compute_vertex_normals()
     return mesh
+
+
+def clean_surface(mesh):
+    """Weld only numerical seams, ≤0.05 mm; keep component count and require closure.
+
+    This does not smooth the shape or repair macroscopic intersections. If a
+    valid candidate is unavailable, return the original and retain its flags.
+    """
+    info={'weld_tolerance_m':0.,'triangles_before':len(mesh.triangles),
+          'triangles_after':len(mesh.triangles),'maximum_allowed_weld_mm':.05}
+    if mesh.is_watertight() and not mesh.is_self_intersecting():return mesh,info
+    component_count=len(mesh.cluster_connected_triangles()[1])
+    for tolerance in (1e-6,5e-6,1e-5,2e-5,5e-5):
+        candidate=o3d.geometry.TriangleMesh(mesh)
+        candidate.merge_close_vertices(tolerance)
+        candidate.remove_degenerate_triangles();candidate.remove_duplicated_triangles();candidate.remove_unreferenced_vertices()
+        if (candidate.is_watertight() and not candidate.is_self_intersecting() and
+                len(candidate.cluster_connected_triangles()[1])==component_count):
+            candidate.compute_vertex_normals()
+            info.update(weld_tolerance_m=tolerance,triangles_after=len(candidate.triangles))
+            return candidate,info
+    return mesh,info
 
 
 def split_mesh(mesh):

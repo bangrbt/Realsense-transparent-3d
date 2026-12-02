@@ -6,13 +6,14 @@ Tái tạo vật trong suốt từ **RGB đa góc và tư thế camera**, phát 
 flowchart LR
   A[D455: RGB và depth nền đục] --> B[ORB nền → matching → PnP/RANSAC]
   U[UR3: TCP pose + hiệu chuẩn tay–mắt] --> P[T_camera_from_world]
-  B --> P
+  B --> G[Pose graph + mặt bàn đo từ depth nền]
+  G --> P
   A --> C[Canny / Sobel / GrabCut / nhãn tay / GlassMaskNet tự huấn luyện]
   C --> M[Silhouette từng góc]
   P --> S[ObjectSDF + biến dạng lưới tứ diện]
   M --> S
   S --> R[Renderer silhouette PyTorch tự viết]
-  R --> L[Envelope MSE + Eikonal]
+  R --> L[Envelope MSE + Eikonal + ràng buộc bề mặt]
   L --> S
   S --> O[Mesh, điểm bề mặt, thành phần liên thông]
   O --> E[Chiếu kiểm tra ở góc giữ lại + đo với mẫu chuẩn]
@@ -27,7 +28,7 @@ Q. Qiao và cộng sự, **TORM: Transparent Objects Reconstruction and Manipula
 | Thành phần | TORM | Triển khai của dự án |
 |---|---|---|
 | Cách đặt vật/camera | Vật cố định; D455 trên tay máy, camera chụp nhiều góc | Giữ bố trí này; hiện cầm tay, tương lai gắn UR3 |
-| Pose thực nghiệm | Động học tay máy sau hand–eye | ORB + depth **nền đục** + PnP khi chưa có robot; nguồn robot tay–mắt riêng |
+| Pose thực nghiệm | Động học tay máy sau hand–eye | ORB/SIFT + depth **nền đục** + PnP/pose graph và mặt bàn; nguồn robot tay–mắt riêng |
 | Phân đoạn | Grounding DINO → SAM | XLA cổ điển, người dùng kiểm tra nhãn, GlassMaskNet tự huấn luyện |
 | Hình học | MLP ba lớp dự đoán SDF và biến dạng tứ diện | ObjectSDF ba lớp, Marching Tetrahedra và trọng số học từ đầu cho từng cảnh |
 | Loss | Envelope theo thời gian + Eikonal, Eq. 2–5 | MSE `mean((M_render-alpha*M_target)^2)`, alpha giảm tuyến tính, Eikonal tại mặt zero; mặc định lấy mẫu vùng chứa lưới và nhân trọng số diện tích, có `--full-frame` đối chiếu |
@@ -73,9 +74,60 @@ Mask tự động được lưu ở `predictions/`, ảnh phủ màu ở `predic
 
 **Chụp nền trống** chỉ hữu ích khi ảnh nền và ảnh có vật ở cùng góc, cùng vị trí camera. Nền không được dùng lại cho các góc khác. Có thể bỏ bước này và phân đoạn/kiểm tra nhãn thủ công; tránh nhấc vật rồi đặt lệch vị trí giữa các ảnh.
 
-Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng; **chưa có tối ưu pose graph toàn cục**. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
+Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng. Khi tái tạo có thể tối ưu pose graph ngoại tuyến trên nền đục: SIFT hai chiều, ORB bổ sung khi thiếu texture, RANSAC 3D/PnP và tối ưu SE(3) robust, cố định frame bàn trống. Các matching dự trữ dùng chọn/kiểm tra cạnh và quyết định chấp nhận; đây là validation nội bộ, không phải ground truth độc lập. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
 
 Giao diện không lưu pose cũ khi tracking thất bại, không tiếp tục phiên cầm tay sau khi mất trạng thái tracker, không ghép camera khác nội tại hoặc hệ tọa độ robot khác. Có thể mở phiên cũ để gán nhãn/tái tạo; muốn chụp tiếp sau ngắt camera cầm tay, tạo phiên mới.
+
+## RGB, RGB-D và độ chính xác hình học
+
+**Tối ưu bề mặt dùng RGB → silhouette đa góc + nội tại K + pose camera.** Depth của kính không được ghép TSDF hoặc fit thành bề mặt. Chế độ D455 cầm tay vẫn là quy trình RGB-D ở bước đặt hệ tọa độ và ước lượng pose trên nền đục. Khi dùng robot đã hiệu chuẩn tay–mắt, nguồn pose được thay bằng động học robot.
+
+Giữ nguyên bố cục, phong cách và thứ tự ba tab của Studio; các cải tiến bên dưới thuộc phần xử lý. Quy ước này được ghi trong `AGENTS.md`.
+
+Cấu hình mặc định dùng lưới **48 → 64**, ảnh tối ưu **192 → 256**, MLP ba lớp rộng 128 với bốn dải Fourier, 1.200 bước và chọn trạng thái theo train IoU ở giai đoạn tinh. Nguồn pose robot/đã hiệu chuẩn được giữ cố định. Mở phiên đã lưu sẽ nạp mesh lần chạy trước trong `reconstruction/` vào tab 3; sau khi sửa nhãn cần tái tạo lại để cập nhật hình học.
+
+Các tùy chọn backend trong `reconstruction` của YAML:
+
+| Tham số | Công dụng |
+|---|---|
+| `fine_grid_resolution`, `fine_image_size` | Chuyển lưới/ảnh sang mức tinh sau `refine_after_fraction`; 0 giữ mức ban đầu |
+| `focus_foreground` | Phóng vùng silhouette sau giai đoạn thô, vẫn có loss kiểm soát cả vùng chứa lưới |
+| `normalize_mask_loss` | Chuẩn hóa theo diện tích vật, giảm việc vật nhỏ bị nền chi phối; khác loss nguyên bản của TORM |
+| `workspace_bounds` | Lấy kích thước lưới theo bán kính/chiều cao vùng quét thay vì khối lập phương |
+| `normal_weight` | Phạt gấp khúc pháp tuyến giữa mặt kề nhau trong lúc học; trọng số cao có thể xóa chi tiết thật |
+| `frequency_bands`, `hidden_width` | Sức biểu diễn của MLP do dự án tự viết; tăng quá cao có thể khớp cả sai số pose |
+| `select_best_training` | Lưu trạng thái có IoU train cao nhất ở nửa sau/giai đoạn tinh; không chọn bằng held-out |
+| `optimise_estimated_poses` | Thử hiệu chỉnh pose cầm tay đồng thời với SDF; không áp dụng cho pose robot/ground truth |
+| `pose_prior_weight` | Prior metric và độ biến thiên giữa lần chụp cho hiệu chỉnh pose; bắt buộc dương khi bật |
+| `support_plane_weight` | Không xuyên mặt bàn và có điểm tiếp xúc với bàn tại world z=0; dùng khi vật đặt trên mặt bàn đã khởi tạo |
+
+Hiệu chỉnh đồng thời cố định camera đầu, giới hạn **từng trục** tịnh tiến 30 mm và từng thành phần vector quay 3°. Chỉ mask train cung cấp gradient ảnh; pose của góc giữ lại chỉ chịu prior và ràng buộc liên tiếp. Đây vẫn là ước lượng dựa trên giả thiết vật/nền bất động, không thay thế hiệu chuẩn tay–mắt.
+
+Với phiên cầm tay trên bàn đục, RANSAC/SVD đo pháp tuyến và độ cao camera từ depth nền ở từng ảnh, loại vùng vật theo mask. Pose graph kết hợp các quan sát mặt bàn với cạnh matching nền. Khi ít nhất 80% view có quan sát bàn, bước tối ưu đồng thời khóa độ nghiêng/độ cao camera, chỉ cho sửa yaw và vị trí ngang; không dùng mask để thay đổi các đại lượng metric đã đo này. `pose_refinement.require_support_plane: true` yêu cầu đủ quan sát bàn trước khi tiếp tục. Các pháp tuyến, độ cao và độ phẳng được lưu trong `support_planes.json`.
+
+Xuất mesh có thể hàn các khe số học với khoảng cách tối đa **0,05 mm**, chỉ nhận kết quả nếu mesh kín, hết tự giao và giữ số thành phần. Đây là xử lý sai số số học, không làm mịn hình hoặc sửa sai hình học lớn. `mesh_cleanup` trong báo cáo ghi ngưỡng thực tế; lỗi lớn hơn vẫn bị báo cần kiểm tra.
+
+Chạy riêng hiệu chỉnh nền qua CLI, không thay `frames.json` gốc:
+
+```bash
+.venv/bin/python project.py reconstruct data/scans/scene_x --device cuda \
+  --allow-estimated-poses --refine-background-poses --out outputs/scene_x
+```
+
+Hoặc đặt `pose_refinement: {enabled: true, feature_count: 2500}` trong YAML dùng cho Studio. Pose mới, matching validation và các frame bị loại nằm trong thư mục output `pose_refinement/`. Nếu bật hiệu chỉnh đồng thời, `optimized_frames.json` và `pose_corrections.json` ghi kết quả riêng. RGB, raw depth và nhãn đã xác nhận không bị thay đổi.
+
+`report.json` ghi bước lưới theo mm, cấu hình thật, nguồn pose, trạng thái được chọn, IoU từng góc và `quality`. Góc giữ lại được chọn theo thứ tự chụp gốc trước khi lọc các hướng quá gần nhau, để hiệu chỉnh pose không vô tình đổi tập đánh giá. Khi đối chiếu báo cáo phiên bản trước, chỉ so sánh trực tiếp những ảnh được giữ lại ở cả hai lần chạy. Studio báo **Cần kiểm tra hình học** khi nhiều góc chiếu sai, held-out thấp hoặc mesh chạm biên thể tích. Các ngưỡng kiểm tra là heuristic của dự án. Bước lưới, IoU cao, mesh kín và số thành phần đều **không phải sai số bề mặt mm**.
+
+Silhouette chỉ ràng buộc biên ngoài nhìn thấy. Hốc khuất, độ dày thành kính và hình học khúc xạ không được xác định đầy đủ bằng loss này. Cần so sánh với mẫu chuẩn CAD/bề mặt đo độc lập, giữ đúng tỷ lệ và hệ tọa độ, trước khi kết luận vật tái tạo gần vật thật đến mức nào. Tăng lưới hoặc làm mịn riêng hình hiển thị không giải quyết được pose sai.
+
+Nếu mới có chiều cao đo thật, kiểm tra riêng một chiều theo trục z của bàn, không ép tỷ lệ mesh:
+
+```bash
+.venv/bin/python project.py evaluate --mesh outputs/scene_x/mesh.ply \
+  --height-mm 205 --out outputs/scene_x/height_validation.json
+```
+
+Phép kiểm tra này không xác nhận đường kính hoặc toàn bộ bề mặt. Cảnh demo có mesh chuẩn tổng hợp dùng kiểm tra riêng hình học; ảnh mô phỏng không phải mô phỏng khúc xạ quang học chính xác của kính thật.
 
 ## Mô hình riêng và dữ liệu huấn luyện
 

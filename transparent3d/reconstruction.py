@@ -13,21 +13,23 @@ from transparent3d.geometry import project
 from transparent3d.networks import ObjectSDF, eikonal_loss
 from transparent3d.tetrahedra import Tetrahedra
 from transparent3d.rendering import project_vertices, hard_silhouette, soft_silhouette
-from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes, component_diagnostics
+from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes, component_diagnostics, clean_surface
 from transparent3d.scene import write_json
-from transparent3d.quality import capture_quality
+from transparent3d.quality import capture_quality, reconstruction_quality, geometry_view_split
+from transparent3d.mesh_regularization import normal_consistency
 
 
 def mask_mse(prediction, target, alpha):
     return (prediction-alpha*target).square().mean()
 
 
-def training_view(view, K, size, device, bounds=None):
+def training_view(view, K, size, device, bounds=None, focus=False):
     full_h, full_w = view.mask.shape
     x0, y0, x1, y1 = 0, 0, full_w, full_h
     if bounds is not None:
         center, extent = bounds
-        corners = np.array(np.meshgrid(*[[-extent,extent]]*3)).reshape(3,-1).T+center
+        extent=np.broadcast_to(extent,(3,))
+        corners = np.array(np.meshgrid(*[[-v,v] for v in extent])).reshape(3,-1).T+center
         pixels, z = project(corners,view.pose,K)
         if (z>.02).all():
             lower,upper = pixels.min(0),pixels.max(0)
@@ -39,6 +41,12 @@ def training_view(view, K, size, device, bounds=None):
             x0,y0 = np.maximum(np.floor(lower-margin),[0,0]).astype(int)
             x1,y1 = np.minimum(np.ceil(upper+margin),[full_w,full_h]).astype(int)
             if x1<=x0 or y1<=y0: x0,y0,x1,y1 = 0,0,full_w,full_h
+    if focus:
+        yy,xx=np.nonzero(view.mask)
+        if len(xx):
+            margin=max(12,int(.20*max(np.ptp(xx)+1,np.ptp(yy)+1)))
+            x0=max(0,int(xx.min())-margin);y0=max(0,int(yy.min())-margin)
+            x1=min(full_w,int(xx.max())+1+margin);y1=min(full_h,int(yy.max())+1+margin)
     cropped = view.mask[y0:y1,x0:x1]
     h,w = cropped.shape
     ratio = min(1., size/max(h, w))
@@ -95,69 +103,154 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     gap = float(np.diff(np.r_[azimuths, azimuths[0]+360]).max())
     if gap > 240:
         raise ValueError('Các góc chưa bao quanh vật. Thu thêm ảnh phía còn lại.')
-    directions = centers/np.linalg.norm(centers, axis=1, keepdims=True)
-    retained = []
-    for i, direction in enumerate(directions):
-        if not any(direction@directions[j] > np.cos(np.radians(5)) for j in retained):
-            retained.append(i)
-    if len(retained) < 3:
+    # Reserve observations by immutable capture order BEFORE pose-dependent
+    # direction filtering, so changing pose estimates cannot change the test set.
+    training,heldout=geometry_view_split(scene.views,config.holdout_stride)
+    if len(training) < 3:
         raise ValueError('Ít hơn ba hướng camera độc lập, không thể tối ưu đa góc.')
-    heldout = retained[config.holdout_stride-1::config.holdout_stride] if config.holdout_stride and len(retained) >= 10 else []
-    training = [i for i in retained if i not in heldout]
     center = np.array([0.,0.,scene.height*.5],np.float32)
     scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
+    if config.workspace_bounds:
+        scale=np.array([scene.radius*1.4,scene.radius*1.4,scene.height*.7],np.float32)
     bounds = (center,scale*(1+.4/config.grid_resolution)) if config.crop_to_volume else None
     views = [training_view(scene.views[i],scene.K,config.image_size,device,bounds) for i in training]
     grid = Tetrahedra(config.grid_resolution, device)
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == 'cuda' else []):
         torch.manual_seed(config.seed)
-        model = ObjectSDF(2/config.grid_resolution).to(device)
+        model = ObjectSDF(2/config.grid_resolution,config.frequency_bands,config.hidden_width).to(device)
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
     center_t = torch.tensor(center, device=device)
+    scale_t=torch.as_tensor(scale,device=device,dtype=torch.float32)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+    pose_model=None;pose_optimizer=None;best_pose_state=None
+    eligible_poses=all(v.pose_source in ('rgbd_background_estimated','rgbd_background_pose_graph_estimated') for v in scene.views)
+    if config.optimise_estimated_poses and eligible_poses:
+        from transparent3d.pose_optimization import PoseCorrections
+        pose_model=PoseCorrections(np.array([v.pose for v in scene.views]),device,
+            lock_support_plane=bool(scene.pose_refinement.get('support_plane_constraints') and scene.pose_refinement.get('accepted')))
+        pose_optimizer=torch.optim.Adam(pose_model.parameters(),lr=.003)
     rng = np.random.default_rng(config.seed)
     history, iou_history = [], []
-    retries = 0; started = time.perf_counter()
+    retries = 0; started = time.perf_counter();best_state=None;best_score=-1.;best_iteration=None
+    fine_start=round(config.iterations*config.refine_after_fraction)
+    focus_start=round(config.iterations*.25)
+    grid_resolution=config.grid_resolution
+    def prepare_views(size,focus):
+        result=[]
+        for index in training:
+            v=training_view(scene.views[index],scene.K,size,device,bounds,focus)
+            if focus: v['coarse']=training_view(scene.views[index],scene.K,min(96,size),device,bounds)
+            result.append(v)
+        return result
     for iteration in range(config.iterations+1):
         if cancelled and cancelled():
             raise InterruptedError('Đã hủy tối ưu theo yêu cầu.')
+        if iteration==focus_start and config.focus_foreground:
+            views=prepare_views(config.image_size,True)
+        if iteration==fine_start and (config.fine_grid_resolution or config.fine_image_size):
+            grid_resolution=config.fine_grid_resolution or config.grid_resolution
+            grid=Tetrahedra(grid_resolution,device);model.cell_size=2/grid_resolution
+            views=prepare_views(config.fine_image_size or config.image_size,config.focus_foreground)
         sdf, deformation = model(grid.points)
         deformed = grid.points+deformation
         surface, faces = grid.surface(deformed, sdf)
-        world = surface*scale+center_t
+        world = surface*scale_t+center_t
         if iteration % 25 == 0 or iteration == config.iterations:
-            score = image_iou(world, faces, views)
+            checked_views=views if pose_model is None else [dict(v,pose=pose_model.pose(index).detach()) for index,v in zip(training,views)]
+            score = image_iou(world, faces, checked_views)
             iou_history.append({'iteration': iteration, 'training_iou': score})
+            if config.select_best_training and iteration>=max(fine_start,config.iterations//2) and score>best_score:
+                best_score=score;best_iteration=iteration
+                best_state={k:v.detach().clone() for k,v in model.state_dict().items()}
+                if pose_model is not None:best_pose_state=pose_model.offsets.detach().clone()
             if progress:
                 progress(iteration, config.iterations, score)
         if iteration == config.iterations:
             break
         selected = rng.choice(len(views), min(config.batch_views, len(views)), replace=False)
         sigma = 1.25-.65*iteration/config.iterations
-        terms, contours = [], []
+        mask_value=0.;contour_value=0.;world_gradient=torch.zeros_like(world)
+        pose_gradient=torch.zeros_like(pose_model.offsets) if pose_model is not None else None
+        fit_poses=pose_model is not None and iteration>=focus_start
         for i in selected:
-            view = views[i]
-            prediction = soft_silhouette(world, faces, view['pose'], view['K'], view['shape'], sigma)
-            terms.append(view['full_image_area_weight']*mask_mse(prediction,view['target'],config.alpha(iteration)))
-            contours.append(view['full_image_area_weight']*(prediction*view['distance']).mean())
-        mask_loss = torch.stack(terms).sum()
-        contour_loss = torch.stack(contours).sum()
-        regularizer = eikonal_loss(model, surface)
-        loss = mask_loss+config.eikonal_weight*regularizer+config.contour_weight*contour_loss
-        if not bool(torch.isfinite(loss)):
-            raise ValueError('Loss không hữu hạn. Kiểm tra dữ liệu và learning_rate.')
-        optimizer.zero_grad(set_to_none=True); loss.backward()
+            base=views[i]
+            passes=[(base,1.)] if 'coarse' not in base else [(base,.8),(base['coarse'],.2)]
+            for view,weight in passes:
+                active_pose=pose_model.pose(training[i]) if fit_poses else view['pose']
+                prediction=soft_silhouette(world,faces,active_pose,view['K'],view['shape'],sigma)
+                normalizer=view['target'].mean().clamp_min(1e-4) if config.normalize_mask_loss else 1.
+                area_weight=1. if config.normalize_mask_loss else view['full_image_area_weight']
+                term=weight*area_weight*mask_mse(prediction,view['target'],config.alpha(iteration))/normalizer
+                contour=weight*area_weight*(prediction*view['distance']).mean()/normalizer
+                value=term+config.contour_weight*contour
+                if fit_poses:
+                    gradient,pose_derivative=torch.autograd.grad(value,(world,pose_model.offsets))
+                    pose_gradient+=pose_derivative.detach()
+                else:gradient=torch.autograd.grad(value,world)[0]
+                world_gradient+=gradient.detach()
+                mask_value+=float(term.detach());contour_value+=float(contour.detach())
+        regularizer=eikonal_loss(model,surface,scale_t if config.workspace_bounds else None)
+        normal_loss=normal_consistency(world,faces) if config.normal_weight else world.sum()*0
+        pose_loss=pose_model.regularizer() if fit_poses else world.sum()*0
+        below=torch.relu(-world[:,2]-.001)
+        plane_loss=(below/.005).square().sum()/(below>0).sum().clamp_min(1)+torch.relu((world[:,2].min()-.002)/.01).square()
+        total_value=(mask_value+config.contour_weight*contour_value+config.eikonal_weight*float(regularizer.detach())
+                     +config.normal_weight*float(normal_loss.detach())+config.pose_prior_weight*float(pose_loss.detach())
+                     +config.support_plane_weight*float(plane_loss.detach()))
+        if not np.isfinite(total_value): raise ValueError('Loss không hữu hạn. Kiểm tra dữ liệu và learning_rate.')
+        # Each renderer graph is freed before the next view. Backpropagate the
+        # accumulated vector-Jacobian product through the shared field once.
+        proxy=(world*world_gradient).sum()+config.eikonal_weight*regularizer+config.normal_weight*normal_loss+config.support_plane_weight*plane_loss
+        if fit_poses:
+            proxy=proxy+(pose_model.offsets*pose_gradient).sum()+config.pose_prior_weight*pose_loss
+            pose_optimizer.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True);proxy.backward()
+        parameters=list(model.parameters())+([] if pose_model is None else list(pose_model.parameters()))
+        if any(p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in parameters):
+            raise ValueError('Gradient hình học/pose không hữu hạn. Giảm learning_rate và kiểm tra pose/ROI.')
         retries += checked_step(model, optimizer, grid)
+        if fit_poses:pose_optimizer.step()
         if iteration % 25 == 0 or iteration == config.iterations-1:
             history.append({'iteration': iteration, 'alpha': config.alpha(iteration),
-                            'total': float(loss.detach()), 'mask': float(mask_loss.detach()),
-                            'eikonal': float(regularizer.detach()), 'contour': float(contour_loss.detach())})
+                            'total': total_value, 'mask': mask_value,
+                            'eikonal': float(regularizer.detach()), 'contour': contour_value,
+                            'normal_consistency':float(normal_loss.detach()),'pose_prior':float(pose_loss.detach()),
+                            'support_plane':float(plane_loss.detach())})
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        if best_pose_state is not None:
+            with torch.no_grad():pose_model.offsets.copy_(best_pose_state)
+        with torch.no_grad():
+            sdf,deformation=model(grid.points);deformed=grid.points+deformation
     # Intersections in float64 avoid rounding tiny neighbouring mesh edges together.
     precise, triangles = grid.surface(deformed.detach().double(), sdf.detach().double())
-    vertices = (precise*scale+center_t.double()).cpu().numpy()
+    vertices = (precise*scale_t.double()+center_t.double()).cpu().numpy()
     mesh = make_mesh(vertices, triangles.cpu().numpy())
+    mesh,mesh_cleanup=clean_surface(mesh)
     if not mesh.has_triangles():
         raise ValueError('Mesh xuất rỗng.')
+    pose_corrections={'requested':bool(config.optimise_estimated_poses),'applied':False,
+                      'reason':'Only original handheld RGB-D background estimates are eligible; calibrated, robot and already corrected poses stay fixed.'}
+    input_pose_sources=sorted({v.pose_source for v in scene.views})
+    if pose_model is not None:
+        pose_corrections=pose_model.report([v.name for v in scene.views])
+        pose_corrections.update(requested=True,applied=True)
+        records=[]
+        for index,view in enumerate(scene.views):
+            pose=pose_model.pose(index).detach().cpu().numpy()
+            records.append({'stem':view.name,'T_cam_from_world':pose.tolist(),
+                            'sequence_index':view.sequence_index if view.sequence_index is not None else index,
+                            'input_T_cam_from_world':view.pose.tolist(),'pose_valid':True,
+                            'pose_source':'silhouette_joint_estimated','pose_quality':pose_corrections['per_view'][view.name]})
+            # Keep the caller's scene immutable and save corrected poses separately.
+        evaluation_views=[copy.copy(v) for v in scene.views]
+        for view,record in zip(evaluation_views,records):
+            view.pose=np.array(record['T_cam_from_world'])
+            view.pose_source='silhouette_joint_estimated'
+            view.pose_quality={'input':view.pose_quality,'correction':record['pose_quality']}
+        scene=copy.copy(scene);scene.views=evaluation_views
+        write_json(directory/'optimized_frames.json',records)
+        write_json(directory/'pose_corrections.json',pose_corrections)
     masks = list(raycast_silhouettes(mesh, [(v.mask.shape, v.pose) for v in scene.views], scene.K))
     per_view = {}
     for view, predicted in zip(scene.views, masks):
@@ -183,7 +276,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             raise OSError('Không xuất được mesh.')
     o3d.io.write_point_cloud(str(directory/'points.ply'), mesh.sample_points_uniformly(20000))
     torch.save({'format': ObjectSDF.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': scale,
+                'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),
+                'frequency_bands':model.frequency_bands,'hidden_width':model.hidden_width,'mesh_grid_resolution':grid_resolution,
+                'mesh_cleanup':mesh_cleanup,
                 'settings': config.to_dict(), 'pretrained_weights_used': False}, directory/'scene_sdf.pt')
     for filename, rows in (('loss.csv', history), ('iou.csv', iou_history)):
         with (directory/filename).open('w', newline='') as stream:
@@ -191,13 +286,23 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     ious = [value['iou'] for value in per_view.values() if value['split'] == 'train']
     test_ious = [value['iou'] for value in per_view.values() if value['split'] == 'held_out_view']
     report = {'capture_quality': capture_quality([v.pose for v in scene.views],scene.height),
+              'pose_refinement':scene.pose_refinement,
+              'joint_pose_corrections':pose_corrections,
+              'mesh_cleanup':mesh_cleanup,
+              'input_pose_sources':input_pose_sources,
               'model': 'ObjectSDF_from_random_initialization', 'device': str(device),
               'pretrained_weights_used': False, 'renderer': 'own_torch_edge_distance_surrogate',
               'reference': 'TORM Eq. 2–5, DOI 10.1109/LRA.2025.3632680',
               'differences_from_paper': ['Project classical/own-trained segmentation replaces Grounding DINO and SAM',
                                          'Project PyTorch silhouette gradient surrogate',
                                          'Fourier features, MLP width and optimizer settings are project choices',
-                                         'Optional bounded-volume crop, with area weighting; sampling and soft tails differ from full-image loss'],
+                                         'Optional bounded-volume/foreground crops; sampling and soft tails differ from full-image loss',
+                                         'Optional object-normalised mask loss, multiresolution grid and anisotropic workspace bounds',
+                                         'Optional adjacent-face normal regularisation to limit unsupported surface folds',
+                                         'Optional bounded joint correction of handheld poses with metric/temporal priors',
+                                         'Opaque support-plane registration, locked tilt/height and table contact/nonpenetration constraints'],
+              'selected_iteration':best_iteration if best_iteration is not None else config.iterations,
+              'mesh_grid_resolution':grid_resolution,'grid_cell_mm':(np.broadcast_to(scale,(3,))*2/grid_resolution*1000).tolist(),
               'iterations': config.iterations, 'elapsed_seconds': round(time.perf_counter()-started, 3),
               'settings': config.to_dict(), 'per_view': per_view, 'median_iou': float(np.median(ious)),
               'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': gap,
@@ -205,15 +310,19 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'object_count': len(objects), 'components': component_diagnostics(objects), 'optimizer_backtracks': retries,
               'workspace_edge_touched': bool(np.any(np.abs((vertices-center)/scale) > .98)),
               'extent_mm': (np.ptp(np.asarray(mesh.vertices), axis=0)*1000).tolist(),
+              'surface_z_bounds_mm':(np.array([np.asarray(mesh.vertices)[:,2].min(),np.asarray(mesh.vertices)[:,2].max()])*1000).tolist(),
               'training_views': [scene.views[i].name for i in training],
               'training_crops_xywh': {scene.views[i].name:v['crop_xywh'] for i,v in zip(training,views)},
               'independent_test_views': [scene.views[i].name for i in heldout],
               'heldout_mean_iou': float(np.mean(test_ious)) if test_ious else None,
               'heldout_median_iou': float(np.median(test_ious)) if test_ious else None,
               'evaluation_scope': 'Unseen camera views of this scene, not unseen-object generalization',
+              'holdout_selection':'immutable_capture_sequence_before_pose_direction_filtering',
               'pose_sources': sorted({v.pose_source for v in scene.views}),
               'contains_estimated_poses': any(v.pose_source not in ('calibrated','robot_hand_eye','synthetic_ground_truth') for v in scene.views),
               'note': 'Training silhouette IoU is not metric accuracy. Inner cavities and thickness are not observed.'}
+    report['quality']=reconstruction_quality(per_view,report['workspace_edge_touched'],report['contains_estimated_poses'],
+        report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None)
     write_json(directory/'report.json', report)
     _plot_history(directory, history, iou_history)
     return mesh, report
@@ -224,8 +333,9 @@ def _plot_history(directory, history, iou_history):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     figure = Figure(figsize=(11, 3.5), constrained_layout=True); FigureCanvasAgg(figure)
     losses, alpha, iou = figure.subplots(1, 3)
-    for key in ('total', 'mask', 'eikonal'):
-        losses.plot([v['iteration'] for v in history], [v[key] for v in history], label=key)
+    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior'):
+        if any(row.get(key,0) for row in history):
+            losses.plot([v['iteration'] for v in history], [v.get(key,0) for v in history], label=key)
     losses.legend(); losses.set(xlabel='Step', ylabel='Raw loss terms')
     alpha.plot([v['iteration'] for v in history], [v['alpha'] for v in history]); alpha.set(xlabel='Step', ylabel='Envelope alpha')
     iou.plot([v['iteration'] for v in iou_history], [v['training_iou'] for v in iou_history]); iou.set(xlabel='Step', ylabel='Training IoU', ylim=(0, 1))
@@ -237,10 +347,11 @@ def mesh_from_checkpoint(checkpoint, resolution=None, device_name='cpu'):
     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
     if state.get('format') != ObjectSDF.format_name or state.get('pretrained_weights_used') is not False:
         raise ValueError('Checkpoint không phải ObjectSDF của dự án.')
-    grid = Tetrahedra(resolution or state['settings']['grid_resolution'], device)
-    model = ObjectSDF(state['cell_size']).to(device); model.load_state_dict(state['state_dict'])
+    grid = Tetrahedra(resolution or state.get('mesh_grid_resolution',state['settings']['grid_resolution']), device)
+    model = ObjectSDF(state['cell_size'],state.get('frequency_bands',2),state.get('hidden_width',96)).to(device); model.load_state_dict(state['state_dict'])
     with torch.no_grad():
         sdf, delta = model(grid.points)
         vertices, faces = grid.surface((grid.points+delta).double(), sdf.double())
     vertices = vertices.cpu().numpy()*state['scale_m']+np.asarray(state['center_m'])
-    return make_mesh(vertices, faces.cpu().numpy())
+    mesh,_=clean_surface(make_mesh(vertices, faces.cpu().numpy()))
+    return mesh

@@ -32,7 +32,8 @@ class RealSenseCamera:
             intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
             self.intrinsics = dict(width=intrinsics.width, height=intrinsics.height,
                                    fx=intrinsics.fx, fy=intrinsics.fy, cx=intrinsics.ppx, cy=intrinsics.ppy,
-                                   coeffs=list(intrinsics.coeffs), depth_scale=sensor.get_depth_scale(), **preferred)
+                                   coeffs=list(intrinsics.coeffs), distortion_model=str(intrinsics.model).split('.')[-1],
+                                   depth_scale=sensor.get_depth_scale(), **preferred)
             self.align = rs.align(rs.stream.color); self.pipeline = pipeline
             for _ in range(8): pipeline.wait_for_frames(5000)
         except Exception:

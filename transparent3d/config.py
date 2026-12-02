@@ -28,6 +28,19 @@ class FitConfig:
     seed: int = 17
     holdout_stride: int = 5
     crop_to_volume: bool = True
+    focus_foreground: bool = False
+    normalize_mask_loss: bool = False
+    workspace_bounds: bool = False
+    fine_grid_resolution: int = 0
+    fine_image_size: int = 0
+    refine_after_fraction: float = .5
+    frequency_bands: int = 2
+    hidden_width: int = 96
+    select_best_training: bool = False
+    normal_weight: float = 0.
+    optimise_estimated_poses: bool = False
+    pose_prior_weight: float = .02
+    support_plane_weight: float = 0.
 
     def validate(self):
         if not 6 <= self.grid_resolution <= 64 or not 1 <= self.iterations <= 20000:
@@ -36,10 +49,18 @@ class FitConfig:
             raise ValueError('image_size cần 32–1024 và batch_views dương.')
         if not 0 < self.learning_rate <= .03 or not 0 < self.decay_fraction <= 1:
             raise ValueError('Learning rate hoặc thời gian envelope không hợp lệ.')
-        if not self.alpha_start >= self.alpha_end > 0 or min(self.eikonal_weight, self.contour_weight) < 0:
+        if not self.alpha_start >= self.alpha_end > 0 or min(self.eikonal_weight, self.contour_weight, self.normal_weight, self.pose_prior_weight, self.support_plane_weight) < 0:
             raise ValueError('Envelope và trọng số loss không hợp lệ.')
         if self.holdout_stride != 0 and self.holdout_stride < 3:
             raise ValueError("holdout_stride cần 0 (tắt) hoặc ≥3.")
+        if self.fine_grid_resolution and not self.grid_resolution<=self.fine_grid_resolution<=64:
+            raise ValueError('Lưới tinh phải từ lưới thô đến 64.')
+        if self.fine_image_size and not self.image_size<=self.fine_image_size<=1024:
+            raise ValueError('Ảnh tinh phải lớn hơn ảnh thô và không quá 1024.')
+        if not 0<self.refine_after_fraction<1 or not 1<=self.frequency_bands<=6 or not 32<=self.hidden_width<=256:
+            raise ValueError('Tham số đa mức/MLP không hợp lệ.')
+        if self.optimise_estimated_poses and self.pose_prior_weight<=0:
+            raise ValueError('Hiệu chỉnh pose cần prior dương để giữ ràng buộc metric.')
         return self
 
     @classmethod

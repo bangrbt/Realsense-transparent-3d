@@ -8,6 +8,10 @@ camera:
 workspace:
   radius_m: 0.06
   height_m: 0.20
+pose_refinement:
+  enabled: true
+  feature_count: 2500
+  require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
 segmentation:
   use_scene_model: true # Ưu tiên mạng học từ nhãn đã sửa của chính phiên
   canny_low: 35
@@ -17,19 +21,32 @@ segmentation:
   closing_size: 5
   # No checkpoint is loaded unless explicitly selected by the user.
 reconstruction:
-  grid_resolution: 32
-  image_size: 128
-  iterations: 2500
+  grid_resolution: 48
+  image_size: 192
+  iterations: 1200
   learning_rate: 0.001
-  batch_views: 2
-  alpha_start: 3.0
+  batch_views: 3
+  alpha_start: 1.2
   alpha_end: 1.0
   decay_fraction: 0.65
   eikonal_weight: 0.02
-  contour_weight: 0.0
+  contour_weight: 0.1
   seed: 17
   crop_to_volume: true # Giữ chi tiết vật nhỏ; chiếu đúng K của vùng chứa toàn lưới
   holdout_stride: 5 # ≥10 views: mỗi góc thứ 5 chỉ dùng đánh giá
+  fine_grid_resolution: 64
+  fine_image_size: 256
+  refine_after_fraction: 0.5
+  frequency_bands: 4
+  hidden_width: 128
+  focus_foreground: true
+  normalize_mask_loss: true
+  workspace_bounds: true
+  select_best_training: true
+  normal_weight: 0.03
+  optimise_estimated_poses: true # Tự bỏ qua pose đã hiệu chuẩn / pose robot
+  pose_prior_weight: 0.01
+  support_plane_weight: 0.1 # Vật đặt trên bàn đã khởi tạo, world z=0
 training:
   image_size: 96
   batch_size: 16

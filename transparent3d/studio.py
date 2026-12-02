@@ -185,8 +185,12 @@ class ReconstructionThread(QThread):
             masks = predict_session(self.directory,self.config,self.checkpoint,self.device,
                                     progress=segmentation_progress,cancelled=self.isInterruptionRequested)
             if masks['cancelled']: raise InterruptedError('Đã dừng phân đoạn theo yêu cầu.')
+            from transparent3d.pose_refinement import prepare_scene_poses
+            pose_file,_=prepare_scene_poses(self.directory,self.output/'pose_refinement',self.config,self.checkpoint,
+                progress=lambda i,n,phase:self.status.emit(20,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
+                cancelled=self.isInterruptionRequested)
             scene = load_scene(self.directory, self.config, checkpoint=self.checkpoint,
-                               device=self.device, artifacts=self.output)
+                               device=self.device, artifacts=self.output,pose_file=pose_file)
             result = reconstruct(scene, FitConfig.from_dict(self.config['reconstruction']), self.device, self.output,
                                  progress=lambda i, total, score: self.status.emit(20+round(79*i/total),
                                      'Đang xuất mesh và báo cáo...' if i==total else f'{i}/{total} · IoU huấn luyện {score:.1%}'),
@@ -503,7 +507,16 @@ class Studio(QMainWindow):
                 volume = read_json(Path(path)/'workspace.json'); self.radius.setValue(volume['radius_m']*100); self.height.setValue(volume['height_m']*100)
             if records: self.frames.setCurrentRow(0)
             self.refresh_annotation_states()
-            self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu; có thể phân đoạn toàn bộ rồi tái tạo.')
+            self.mesh_view.vertices=None;self.mesh_view.faces=None;self.mesh_view.update()
+            mesh_path=Path(path)/'reconstruction/mesh.ply'
+            has_result=False
+            if mesh_path.is_file():
+                import open3d as o3d
+                mesh=o3d.io.read_triangle_mesh(str(mesh_path))
+                if mesh.has_triangles() and np.isfinite(np.asarray(mesh.vertices)).all():
+                    self.mesh_view.set_mesh(mesh);has_result=True
+            result_text=' Tab 3 hiển thị kết quả lần chạy trước; tái tạo lại nếu đã sửa nhãn.' if has_result else ''
+            self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu.'+result_text)
         except Exception as exc: self.message(str(exc))
 
     def refresh_annotation_states(self):
@@ -649,7 +662,12 @@ class Studio(QMainWindow):
     def completed(self, result):
         self.progress.setValue(100)
         mesh, report = result; self.mesh_view.set_mesh(mesh); self.tabs.setCurrentIndex(2)
-        self.message(f"Hoàn tất trên {report['device']} · {report['object_count']} thành phần · IoU {report['median_iou']:.1%}. Kích thước mm cần mẫu chuẩn kiểm chứng.")
+        quality=report.get('quality',{})
+        state='Cần kiểm tra hình học' if quality.get('status')=='needs_review' else 'Đã xuất mesh'
+        held=report.get('heldout_mean_iou')
+        validation=f' · IoU góc giữ lại {held:.1%}' if held is not None else ''
+        self.message(f"{state} trên {report['device']} · {report['object_count']} thành phần{validation}. "
+                     +(quality.get('reasons') or ['Kích thước mm cần mẫu chuẩn kiểm chứng.'])[0])
 
     def failed(self,text): self.message(text)
     def cancel(self):

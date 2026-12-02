@@ -22,13 +22,32 @@ from transparent3d.segmentation import classical_segment, LearnedSegmenter
 from transparent3d.scene import read_json, load_scene, write_json, Scene, View
 from transparent3d.synthetic import create_scene
 from transparent3d.training import segmentation_loss, SegmentationData, build_training_dataset
-from transparent3d.evaluation import surface_metrics, raycast_silhouettes
+from transparent3d.evaluation import surface_metrics, raycast_silhouettes, height_metrics, clean_surface
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class CoreTests(unittest.TestCase):
+    def test_numerical_welding_closes_a_tiny_seam_without_rescaling(self):
+        mesh=o3d.geometry.TriangleMesh.create_box(.04,.04,.1)
+        vertices=np.asarray(mesh.vertices);faces=np.asarray(mesh.triangles).copy()
+        corner=int(faces[0,0]);vertices=np.vstack((vertices,vertices[corner]+[8e-6,0,0]));faces[0,0]=len(vertices)-1
+        mesh=o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(vertices),o3d.utility.Vector3iVector(faces))
+        self.assertFalse(mesh.is_watertight())
+        fixed,report=clean_surface(mesh)
+        self.assertTrue(fixed.is_watertight());self.assertLessEqual(report['weld_tolerance_m'],5e-5)
+        np.testing.assert_allclose(np.ptp(np.asarray(fixed.vertices),axis=0),[.04,.04,.1],atol=1e-5)
+    def test_physical_height_check_exposes_scale_error_without_altering_the_mesh(self):
+        mesh=o3d.geometry.TriangleMesh.create_box(.04,.04,.11).translate((1.,2.,3.))
+        vertices=np.asarray(mesh.vertices).copy()
+        report=height_metrics(mesh,100.)
+        self.assertAlmostEqual(report['absolute_height_error_mm'],10.)
+        self.assertAlmostEqual(report['relative_height_error_percent'],10.)
+        self.assertFalse(report['geometry_rescaled'])
+        np.testing.assert_array_equal(vertices,np.asarray(mesh.vertices))
+        with self.assertRaises(ValueError):height_metrics(mesh,0.)
+
     def test_active_source_never_imports_model_zoo_or_downloads_weights(self):
         forbidden = {'transformers', 'torchvision', 'timm', 'nvdiffrast', 'huggingface_hub', 'src'}
         for source in (ROOT/'transparent3d').glob('*.py'):
@@ -205,10 +224,11 @@ class CoreTests(unittest.TestCase):
                       {'method': 'synthetic_ground_truth'}) for i, (pose, mask) in enumerate(zip(poses, masks))]
         with TemporaryDirectory() as folder:
             scores = []
-            mesh, report = reconstruct(Scene(K, views, .065, .13), FitConfig(grid_resolution=10, image_size=40, iterations=100),
+            mesh, report = reconstruct(Scene(K, views, .065, .13), FitConfig(grid_resolution=10, image_size=40, iterations=100,optimise_estimated_poses=True),
                                        'cpu', folder, progress=lambda i, total, score: scores.append(score))
             self.assertGreater(scores[-1], scores[0]+.15)
             self.assertFalse(report['pretrained_weights_used'])
+            self.assertFalse(report['joint_pose_corrections']['applied'])
             self.assertTrue(mesh.is_watertight())
             restored = mesh_from_checkpoint(Path(folder)/'scene_sdf.pt', 10)
             np.testing.assert_allclose(np.asarray(restored.vertices), np.asarray(mesh.vertices), atol=1e-8)
@@ -250,6 +270,28 @@ class CoreTests(unittest.TestCase):
         truth = cropped['target']>.5
         self.assertGreater(float((predicted&truth).sum()/(predicted|truth).sum()),.9)
         self.assertLess(cropped['full_image_area_weight'],.5)
+
+
+    def test_multiresolution_field_preserves_its_actual_grid_and_checkpoint_geometry(self):
+        K=np.array([[180.,0,60.],[0,180.,50.],[0,0,1.]])
+        poses=[orbit_pose(a) for a in np.linspace(0,2*np.pi,6,endpoint=False)]
+        truth=o3d.geometry.TriangleMesh.create_box(.04,.04,.10).translate((-.02,-.02,0))
+        masks=list(raycast_silhouettes(truth,[((100,120),p) for p in poses],K))
+        views=[View(str(i),np.zeros((100,120,3),np.uint8),np.uint8(m),p,{}) for i,(m,p) in enumerate(zip(masks,poses))]
+        for view in views:view.pose_source='rgbd_background_estimated'
+        original_poses=[v.pose.copy() for v in views]
+        config=FitConfig(grid_resolution=8,image_size=40,iterations=80,frequency_bands=3,hidden_width=64,
+            fine_grid_resolution=12,fine_image_size=64,workspace_bounds=True,focus_foreground=True,
+            normalize_mask_loss=True,select_best_training=True,normal_weight=.05,optimise_estimated_poses=True,support_plane_weight=.1)
+        with TemporaryDirectory() as folder:
+            mesh,report=reconstruct(Scene(K,views,.065,.14),config,'cpu',folder)
+            self.assertEqual(report['mesh_grid_resolution'],12)
+            self.assertGreaterEqual(report['selected_iteration'],40)
+            restored=mesh_from_checkpoint(Path(folder)/'scene_sdf.pt')
+            np.testing.assert_allclose(np.asarray(restored.vertices),np.asarray(mesh.vertices),atol=1e-8)
+            self.assertTrue(np.isfinite(np.asarray(mesh.vertices)).all())
+            self.assertTrue((Path(folder)/'optimized_frames.json').is_file())
+            for view,original in zip(views,original_poses):np.testing.assert_array_equal(view.pose,original)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'Requires GPU access outside sandbox')
     def test_custom_cuda_renderer_backpropagates(self):

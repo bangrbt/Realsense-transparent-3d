@@ -1,0 +1,8 @@
+# Quy ước dự án Transparent3D
+
+- Giữ nguyên bố cục, thứ tự ba tab, phong cách và cấu trúc giao diện Studio hiện tại. Đây là yêu cầu trực tiếp của chủ dự án. Phát triển thuật toán và chức năng phía sau; chỉ thay đổi bố cục khi người dùng yêu cầu.
+- Dự án môn Xử lý ảnh và Thị giác robot: giải thích rõ hình học camera, nguồn pose, phân đoạn và đánh giá. Model do dự án tự viết/huấn luyện; không thêm mạng hoặc trọng số huấn luyện sẵn từ bên ngoài.
+- Không dùng ArUco. Hiện D455 cầm tay quanh vật cố định; tương lai UR3 lấy pose qua hiệu chuẩn tay–mắt.
+- Bảo toàn RGB, depth gốc, frames.json và nhãn đã được người dùng xác nhận. Lưu pose hiệu chỉnh và kết quả thí nghiệm riêng, có nguồn gốc và số liệu trước/sau.
+- Không đồng nhất IoU silhouette với độ chính xác 3D hoặc sai số mm. Chỉ kết luận cải thiện theo những phép đo đã thực hiện; dữ liệu thật cần mẫu chuẩn độc lập để xác nhận kích thước.
+- Chỉ đưa code, cấu hình, kiểm tra và hướng dẫn lên Git. Không commit dữ liệu quét, ảnh phòng, checkpoint, môi trường hoặc output. Làm việc trên nhánh cá nhân; không đẩy trực tiếp main.

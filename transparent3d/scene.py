@@ -20,6 +20,7 @@ class View:
     provenance: dict
     pose_source: str = 'calibrated'
     pose_quality: dict = field(default_factory=dict)
+    sequence_index: int | None = None
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Scene:
     views: list
     radius: float
     height: float
+    pose_refinement: dict = field(default_factory=dict)
 
 
 def intrinsics_matrix(data):
@@ -58,13 +60,13 @@ def write_image(path, image):
     if not cv2.imwrite(str(path),image): raise OSError(f"Không lưu được ảnh: {path}")
 
 
-def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None):
+def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None, pose_file=None):
     from transparent3d.annotations import cached_prediction, mask_context
     directory = Path(directory)
     checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
     intrinsics = read_json(directory/'intrinsics.json')
     K = intrinsics_matrix(intrinsics)
-    records = read_json(directory/'frames.json')
+    records = read_json(pose_file or directory/'frames.json')
     if not isinstance(records, list):
         raise ValueError('frames.json phải là danh sách các view đã ghi.')
     names = [r['stem'] for r in records]
@@ -83,10 +85,10 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
     views = []; rejected = {}
-    for record in records:
+    for sequence_index,record in enumerate(records):
         name = record['stem']
         if not record.get('pose_valid', False):
-            rejected[name] = 'Thiếu pose đã hiệu chuẩn'; continue
+            rejected[name] = record.get('pose_quality',{}).get('reason','Thiếu pose hợp lệ'); continue
         pose_source = record.get('pose_source', 'unknown')
         if (pose_source not in ('calibrated', 'robot_hand_eye', 'synthetic_ground_truth')
                 and not config.get('allow_estimated_poses', False)):
@@ -146,10 +148,11 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1])):
             rejected[name] = 'Vật chạm mép ảnh'; continue
         provenance['mask_sha256'] = hashlib.sha256(mask.tobytes()).hexdigest()
-        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{})))
+        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index)))
     if artifacts:
         write_json(Path(artifacts)/'input_rejections.json', rejected)
     if len(views) < 3:
         reasons = '; '.join(sorted(set(rejected.values())))
         raise ValueError(f'Chỉ có {len(views)} view hợp lệ, cần ≥3 góc. {reasons}')
-    return Scene(K, views, radius, height)
+    refinement=read_json(Path(pose_file).parent/'report.json') if pose_file and (Path(pose_file).parent/'report.json').is_file() else {}
+    return Scene(K, views, radius, height,refinement)

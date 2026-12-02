@@ -164,6 +164,20 @@ class StudioTests(unittest.TestCase):
         self.assertIn('6 nhãn',self.window.info.text())
         self.assertTrue(self.window.run_button.isEnabled())
 
+    def test_open_session_loads_its_saved_mesh_and_clears_mesh_from_another_session(self):
+        from unittest.mock import patch
+        import open3d as o3d
+        from test_annotations import annotation_fixture
+        annotation_fixture(self.root)
+        folder=self.root/'reconstruction';folder.mkdir()
+        o3d.io.write_triangle_mesh(str(folder/'mesh.ply'),o3d.geometry.TriangleMesh.create_box(.04,.04,.1))
+        with patch('transparent3d.studio.QFileDialog.getExistingDirectory',return_value=str(self.root)):
+            self.window.open_session()
+            self.assertIsNotNone(self.window.mesh_view.vertices)
+            (folder/'mesh.ply').unlink()
+            self.window.open_session()
+            self.assertIsNone(self.window.mesh_view.vertices)
+
 
 
 if __name__ == '__main__': unittest.main()

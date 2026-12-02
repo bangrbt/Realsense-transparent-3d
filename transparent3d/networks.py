@@ -52,27 +52,33 @@ class ObjectSDF(nn.Module):
     """
     format_name = 'transparent3d-sdf-v1'
 
-    def __init__(self, cell_size):
+    def __init__(self, cell_size, frequency_bands=2, hidden_width=96):
         super().__init__()
         self.cell_size = float(cell_size)
-        self.field = nn.Sequential(nn.Linear(15, 96), nn.Softplus(beta=20),
-                                   nn.Linear(96, 96), nn.Softplus(beta=20), nn.Linear(96, 4))
+        self.frequency_bands=int(frequency_bands);self.hidden_width=int(hidden_width)
+        self.field = nn.Sequential(nn.Linear(3+6*self.frequency_bands, self.hidden_width), nn.Softplus(beta=20),
+                                   nn.Linear(self.hidden_width, self.hidden_width), nn.Softplus(beta=20), nn.Linear(self.hidden_width, 4))
         nn.init.zeros_(self.field[-1].weight)
         nn.init.zeros_(self.field[-1].bias)
 
     def forward(self, points):
-        encoded = torch.cat((points, torch.sin(math.pi*points), torch.cos(math.pi*points),
-                             torch.sin(2*math.pi*points), torch.cos(2*math.pi*points)), -1)
+        features=[points]
+        for band in range(self.frequency_bands):
+            features.extend((torch.sin((2**band)*math.pi*points),torch.cos((2**band)*math.pi*points)))
+        encoded = torch.cat(features,-1)
         outputs = self.field(encoded)
         sdf = torch.linalg.vector_norm(points, dim=-1)-.8+.35*outputs[:, 0]
         delta = .2*self.cell_size*torch.tanh(outputs[:, 1:])
         return sdf, delta
 
 
-def eikonal_loss(model, surface_points):
+def eikonal_loss(model, surface_points, world_scale=None):
     if not len(surface_points):
         raise ValueError('Không có điểm zero-crossing để tính Eikonal.')
     points = surface_points if surface_points.requires_grad else surface_points.detach().requires_grad_(True)
     sdf, _ = model(points)
     gradient = torch.autograd.grad(sdf.sum(), points, create_graph=True)[0]
+    if world_scale is not None:
+        scale=torch.as_tensor(world_scale,device=gradient.device,dtype=gradient.dtype)
+        gradient=gradient*scale.prod().pow(1/3)/scale
     return (gradient.norm(dim=-1)-1).square().mean()
