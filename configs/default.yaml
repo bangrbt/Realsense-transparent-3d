@@ -5,18 +5,26 @@ camera:
   width: 1280
   height: 720
   fps: 30
+  warmup_frames: 60
+  lock_color_controls: true # Khóa giá trị exposure/WB đã đo sau warm-up; khôi phục khi ngắt camera
   spatial_depth_filter: true # Lọc disparity/spatial khi đọc; giữ raw, không lấp lỗ hoặc tái dùng frame cũ
 workspace:
   radius_m: 0.15
   height_m: 0.30
 capture:
   auto_after_first_view: true # Space chụp đầu, sau đó tự chọn góc; A bật/tạm dừng
-  max_views: 80
+  max_views: 120
   interval_s: 0.7
-  min_angle_deg: 8
+  min_angle_deg: 6
+  prefer_coverage_cells: true
+  reject_clipped_workspace: true
+  azimuth_sectors: 24
+  elevation_levels_deg: [20, 40, 60]
+  elevation_tolerance_deg: 10
   min_sharpness: 20
-  max_speed_m_s: 0.1
-  max_angular_speed_deg_s: 10
+  max_speed_m_s: 0.03
+  max_angular_speed_deg_s: 3
+  stationary_dwell_s: 0.25
 pose_refinement:
   enabled: true
   exclude_workspace: true # Pose nền không phụ thuộc mask vật hoặc nhãn tay; loại toàn thể tích ROI

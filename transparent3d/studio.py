@@ -410,12 +410,14 @@ class Studio(QMainWindow):
                 if len(self.records)>=self.config.get('capture',{}).get('max_views',80):
                     self.auto_capture_armed=False;self.message('Đã đủ số góc tự quét. Kiểm tra phủ góc rồi bấm Tái tạo; A để bật lại.')
                 else:
+                    scan_roi=workspace_roi(self.frame['color'].shape[:2],self.pose,intrinsics_matrix(self.intrinsics),
+                        self.radius.value()/100,self.height.value()/100) if self.pose is not None else None
                     ready,reason=self.capture_policy.consider(self.frame['color'],self.pose,self.frame['host_timestamp_unix'],
-                        [np.asarray(r['T_cam_from_world']) for r in self.records],self.height.value()/100)
+                        [np.asarray(r['T_cam_from_world']) for r in self.records],self.height.value()/100,scan_roi)
                     if ready:self.capture(automatic=True)
                     else:self.statusBar().showMessage(f'Tự quét · {len(self.records)} view · {reason} · A: tạm dừng')
         except Exception as exc:
-            self.capture_policy.last=None;self.capture_policy.stable=0
+            self.capture_policy.last=None;self.capture_policy.stable=0;self.capture_policy.stable_since=None
             self.pose = None; self.pose_report = {}
             if self.frame is not None: self.live.set_image(self.frame['color'])
             self.statusBar().showMessage('Không lưu view khi mất pose')
@@ -489,6 +491,8 @@ class Studio(QMainWindow):
             self.message(str(exc)); return
         if self.box:
             x, y, w, h = self.box; selected = np.zeros_like(roi); selected[y:y+h, x:x+w] = 255; roi &= selected
+        if np.count_nonzero(roi)<100:
+            self.message('ROI vật không nằm trong ảnh. Chỉnh hướng camera trước khi chụp.');return
         write_image(str(directory/'color'/f'{name}.png'), self.frame['color'])
         write_image(str(directory/'depth_raw'/f'{name}.png'), self.frame['depth'])
         if 'depth_filtered' in self.frame:
@@ -505,6 +509,10 @@ class Studio(QMainWindow):
                              'pose_quality':copy.deepcopy(self.pose_report),
                              'background_same_view':reference is not None}]
         pending_records[-1]['user_box_xywh']=list(self.box) if self.box else None
+        from transparent3d.acquisition import frame_quality
+        pending_records[-1]['capture_image_quality']=frame_quality(self.frame['color'],roi)
+        if 'capture_controls' in self.frame:
+            pending_records[-1]['capture_controls']=copy.deepcopy(self.frame['capture_controls'])
         if 'depth_filter_metadata' in self.frame:
             pending_records[-1]['depth_processing']=copy.deepcopy(self.frame['depth_filter_metadata'])
         if self.origin_evidence is not None:
@@ -521,7 +529,10 @@ class Studio(QMainWindow):
         self.session_directory = directory.resolve(); self.path.setReadOnly(True)
         self.radius.setEnabled(False); self.height.setEnabled(False)
         self.frames.addItem(name)
-        self.message(f"Đã lưu {len(self.records)} view. Khoảng trống góc lớn nhất {quality['max_azimuth_gap_deg']:.0f}°. Thu khoảng 50 ảnh, nhiều độ cao; giữ vật cố định.")
+        plan=quality['capture_plan'];target=plan['suggested_next_view']
+        advice=(f"Thêm vòng {target['elevation_deg']:.0f}°, phương vị tương đối {target['relative_azimuth_deg']:.0f}°." if target else
+            'Đủ ba vòng; quay lại góc đầu kiểm tra khép vòng rồi tái tạo.')
+        self.message(f"Đã lưu {len(self.records)} view · phủ {plan['covered_cells']}/{plan['target_cells']} ô góc. {advice}")
 
     def new_session(self):
         if self.processing():

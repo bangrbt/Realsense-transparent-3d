@@ -3,6 +3,7 @@ import copy
 import csv
 from pathlib import Path
 import time
+import math
 
 import cv2
 import numpy as np
@@ -19,8 +20,14 @@ from transparent3d.quality import capture_quality, reconstruction_quality, geome
 from transparent3d.mesh_regularization import normal_consistency
 
 
-def mask_mse(prediction, target, alpha):
-    return (prediction-alpha*target).square().mean()
+def mask_mse(prediction, target, alpha, valid=None):
+    error=(prediction-alpha*target).square()
+    return (error if valid is None else error*valid).mean()
+
+
+def decay_learning_rate(optimizer,previous,current):
+    """Apply relative decay so previous feasibility backtracking stays in force."""
+    for group in optimizer.param_groups:group['lr']*=current/previous
 
 
 def support_field(sdf,positions,center,scale,tolerance_m=.001):
@@ -74,11 +81,14 @@ def training_view(view, K, size, device, bounds=None, focus=False):
     intrinsic[0] *= sx; intrinsic[1] *= sy
     intrinsic[0, 2] += .5*sx-.5; intrinsic[1, 2] += .5*sy-.5
     target = cv2.resize(cropped.astype(np.float32), (width, height), interpolation=cv2.INTER_NEAREST)
-    distance = cv2.distanceTransform(np.uint8(target < .5), cv2.DIST_L2, 5)
+    valid=(np.ones_like(target) if view.valid_mask is None else cv2.resize(
+        view.valid_mask[y0:y1,x0:x1].astype(np.float32),(width,height),interpolation=cv2.INTER_NEAREST))
+    distance = cv2.distanceTransform(np.uint8((target < .5)&(valid>.5)), cv2.DIST_L2, 5)
     return {'crop_xywh': [int(x0),int(y0),int(w),int(h)], 'full_image_area_weight':float(w*h/(full_w*full_h)),
             'pose': torch.tensor(view.pose, dtype=torch.float32, device=device),
             'K': torch.tensor(intrinsic, dtype=torch.float32, device=device), 'shape': (height, width),
             'target': torch.tensor(target, device=device),
+            'valid_mask':torch.tensor(valid,device=device),
             'distance': torch.tensor(distance/max(height, width), device=device)}
 
 
@@ -88,7 +98,8 @@ def image_iou(vertices, faces, views):
     for view in views:
         predicted = hard_silhouette(project_vertices(vertices, view['pose'], view['K']), faces, view['shape'])
         truth = view['target'] > .5
-        values.append(float((predicted & truth).sum()/(predicted | truth).sum().clamp_min(1)))
+        valid=view.get('valid_mask',torch.ones_like(view['target']))>.5
+        values.append(float((predicted & truth & valid).sum()/((predicted | truth)&valid).sum().clamp_min(1)))
     return float(np.mean(values))
 
 
@@ -140,6 +151,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
     if config.workspace_bounds:
         scale=np.array([scene.radius*1.4,scene.radius*1.4,scene.height*.7],np.float32)
+    if scene.geometry_bounds is not None:
+        center,scale=[np.asarray(v,np.float32) for v in scene.geometry_bounds]
     bounds_report={}
     if config.auto_bounds:
         from transparent3d.volume import fit_volume
@@ -169,7 +182,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     retries = 0; started = time.perf_counter();best_state=None;best_score=-1.;best_iteration=None
     fine_start=round(config.iterations*config.refine_after_fraction)
     focus_start=round(config.iterations*.25)
-    grid_resolution=config.grid_resolution
+    grid_resolution=config.grid_resolution;previous_lr_factor=1.;clipped_steps=0;maximum_gradient_norm=0.
     def prepare_views(size,focus):
         result=[]
         for index in training:
@@ -180,6 +193,10 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     for iteration in range(config.iterations+1):
         if cancelled and cancelled():
             raise InterruptedError('Đã hủy tối ưu theo yêu cầu.')
+        lr_factor=config.learning_rate_end_ratio+(1-config.learning_rate_end_ratio)*.5*(1+math.cos(math.pi*iteration/config.iterations))
+        decay_learning_rate(optimizer,previous_lr_factor,lr_factor)
+        if pose_optimizer is not None:decay_learning_rate(pose_optimizer,previous_lr_factor,lr_factor)
+        previous_lr_factor=lr_factor
         if iteration==focus_start and config.focus_foreground:
             views=prepare_views(config.image_size,True)
         if iteration==fine_start and (config.fine_grid_resolution or config.fine_image_size):
@@ -217,8 +234,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                 prediction=soft_silhouette(world,faces,active_pose,view['K'],view['shape'],sigma)
                 normalizer=view['target'].mean().clamp_min(1e-4) if config.normalize_mask_loss else 1.
                 area_weight=1. if config.normalize_mask_loss else view['full_image_area_weight']
-                term=weight*area_weight*mask_mse(prediction,view['target'],config.alpha(iteration))/normalizer
-                contour=weight*area_weight*(prediction*view['distance']).mean()/normalizer
+                term=weight*area_weight*mask_mse(prediction,view['target'],config.alpha(iteration),view['valid_mask'])/normalizer
+                contour=weight*area_weight*(prediction*view['distance']*view['valid_mask']).mean()/normalizer
                 value=term+config.contour_weight*contour
                 if fit_poses:
                     gradient,pose_derivative=torch.autograd.grad(value,(world,pose_model.offsets))
@@ -251,6 +268,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         parameters=list(model.parameters())+([] if pose_model is None else list(pose_model.parameters()))
         if any(p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in parameters):
             raise ValueError('Gradient hình học/pose không hữu hạn. Giảm learning_rate và kiểm tra pose/ROI.')
+        if config.gradient_clip_norm:
+            norm=float(torch.nn.utils.clip_grad_norm_(parameters,config.gradient_clip_norm,error_if_nonfinite=True))
+            maximum_gradient_norm=max(maximum_gradient_norm,norm);clipped_steps+=int(norm>config.gradient_clip_norm)
         retries += checked_step(model, optimizer, grid,center_t,scale_t,bool(config.support_plane_weight),ceiling_m)
         if fit_poses:pose_optimizer.step()
         if iteration % 25 == 0 or iteration == config.iterations-1:
@@ -309,7 +329,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     per_view = {}
     for view, predicted in zip(scene.views, masks):
         truth = view.mask > 0
-        iou = float((truth & predicted).sum()/max((truth | predicted).sum(), 1))
+        known=np.ones_like(truth) if view.valid_mask is None else view.valid_mask>0
+        iou = float((truth & predicted & known).sum()/max(((truth | predicted)&known).sum(), 1))
         per_view[view.name] = {'iou': iou, 'segmentation': view.provenance, 'pose_source': view.pose_source, 'pose_quality': view.pose_quality,
                                'split': 'held_out_view' if view.name in {scene.views[i].name for i in heldout}
                                else ('train' if view.name in {scene.views[i].name for i in training} else 'duplicate_direction_not_trained')}
@@ -374,6 +395,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': gap,
               'watertight': mesh.is_watertight(), 'self_intersecting': mesh.is_self_intersecting(),
               'object_count': len(objects), 'components': component_diagnostics(objects), 'optimizer_backtracks': retries,
+              'optimizer_stability':{'cosine_end_ratio':config.learning_rate_end_ratio,'gradient_clip_norm':config.gradient_clip_norm,
+                  'clipped_steps':clipped_steps,'maximum_gradient_norm_before_clip':maximum_gradient_norm,
+                  'final_learning_rate':optimizer.param_groups[0]['lr']},
               'workspace_edge_touched': bool(np.any(np.abs((vertices-center)/scale) > .98)),
               'extent_mm': (np.ptp(np.asarray(mesh.vertices), axis=0)*1000).tolist(),
               'surface_z_bounds_mm':(np.array([np.asarray(mesh.vertices)[:,2].min(),np.asarray(mesh.vertices)[:,2].max()])*1000).tolist(),
@@ -388,7 +412,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'contains_estimated_poses': any(v.pose_source not in ('calibrated','robot_hand_eye','synthetic_ground_truth') for v in scene.views),
               'note': 'Training silhouette IoU is not metric accuracy. Inner cavities and thickness are not observed.'}
     report['quality']=reconstruction_quality(per_view,report['workspace_edge_touched'],report['contains_estimated_poses'],
-        report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None)
+        report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None,
+        capture_information=report['capture_quality'])
     proposed_counts=sorted({int(v.provenance['object_count']) for v in scene.views
                            if v.provenance.get('method')=='own_RGBD_multiview_graphcut' and 'object_count' in v.provenance})
     report['automatic_proposal_object_counts']=proposed_counts

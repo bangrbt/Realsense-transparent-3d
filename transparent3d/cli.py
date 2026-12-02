@@ -22,6 +22,9 @@ def parser():
     hand_eye.add_argument('--tcp-frame', required=True)
     hand_eye.add_argument('--world', type=Path, required=True, help='JSON ma trận T_base_from_world 4×4, mét')
     studio = sub.add_parser('studio', help='Chụp, gán nhãn và tái tạo trong giao diện của dự án')
+    capture_report=sub.add_parser('capture-report',help='Kiểm tra phủ góc/độ nét/depth nền và chỉ ra góc cần chụp thêm')
+    capture_report.add_argument('scene',type=Path);capture_report.add_argument('--out',type=Path,required=True)
+    capture_report.add_argument('--pose-file',type=Path)
     segment = sub.add_parser('segment', help='Xem từng bước XLA của một ảnh RGB')
     segment.add_argument('image', type=Path); segment.add_argument('--background', type=Path)
     segment.add_argument('--roi', nargs=4, type=int, required=True, metavar=('X', 'Y', 'W', 'H'))
@@ -81,7 +84,7 @@ def parser():
         command.add_argument('--holdout-stride', type=int)
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic):
+    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic,capture_report):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     return p
 
@@ -99,6 +102,10 @@ def main(argv=None):
         from transparent3d.scene import write_json
         config = load_config(args.config)
         device_name = getattr(args, 'device', None) or config['device']
+        if args.command=='capture-report':
+            from transparent3d.capture_report import audit_capture
+            result=audit_capture(args.scene,args.out,config,args.pose_file)
+            print(json.dumps({'capture_plan':result['capture_quality']['capture_plan'],'issues':result['issues']},indent=2,ensure_ascii=False));return 0
         if args.command=='auto-segment':
             from transparent3d.automatic_rgbd import build_selector,export_selection
             from transparent3d.scene import read_json,intrinsics_matrix

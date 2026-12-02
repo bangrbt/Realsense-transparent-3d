@@ -31,6 +31,8 @@ class DepthConstraints:
 def reliable_depth(scene,training,max_points=4096,cancelled=None):
     K=scene.K;pool=[];sources=[];candidates=0
     prepared={i:filter_depth(scene.views[i].depth_m).depth_m for i in training if scene.views[i].depth_m is not None}
+    for i,z in prepared.items():
+        if scene.views[i].valid_mask is not None:z[scene.views[i].valid_mask==0]=0
     for index in training:
         if cancelled and cancelled():raise InterruptedError('Đã dừng kiểm tra RGB-D.')
         view=scene.views[index];z=prepared.get(index)

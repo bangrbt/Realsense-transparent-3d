@@ -17,6 +17,8 @@ def surface_evidence(mesh,scene,depth_points=None):
         uv=camera[:,:2]/camera[:,2:]*[K[0,0],K[1,1]]+[K[0,2],K[1,2]]
         xy=np.rint(uv).astype(int);h,w=view.mask.shape
         valid=(camera[:,2]>.02)&(xy[:,0]>=0)&(xy[:,0]<w)&(xy[:,1]>=0)&(xy[:,1]<h)
+        if view.valid_mask is not None:
+            ids=np.flatnonzero(valid);valid[ids]&=view.valid_mask[xy[ids,1],xy[ids,0]]>0
         boundary=cv2.morphologyEx(np.uint8(view.mask>0),cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8))
         distance=cv2.distanceTransform(np.uint8(boundary==0),cv2.DIST_L2,5)
         origin=-view.pose[:3,:3].T@view.pose[:3,3];directions=points-origin

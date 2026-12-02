@@ -26,6 +26,10 @@ def initialize_hull(model,grid,scene,training,center,scale,steps,seed=17,cancell
             signed=F.grid_sample(image[None,None],coordinates[None,None],align_corners=True)[0,0,0]
             metric=signed*camera[:,2]/float((scene.K[0,0]+scene.K[1,1])/2)
             invalid=(coordinates.abs()>1).any(1)|(camera[:,2]<.05)
+            if v.valid_mask is not None:
+                known=F.grid_sample(torch.tensor(v.valid_mask,device=device,dtype=torch.float32)[None,None],
+                    coordinates[None,None],mode='nearest',align_corners=True)[0,0,0]>.5
+                invalid|=~known
             metric[invalid]=torch.nan;fields.append(metric)
         # Cropped publisher views carry no observation outside the image.
         # Treating that space as background would carve away real surfaces.

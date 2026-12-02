@@ -157,12 +157,13 @@ def main():
     parser.add_argument('scenes',type=Path,nargs='+');parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--device',choices=['cuda','cpu'],default='cuda')
     parser.add_argument('--iterations',type=int,default=1200);parser.add_argument('--gt-masks',action='store_true')
+    parser.add_argument('--config',type=Path,default=ROOT/'configs/default.yaml')
     parser.add_argument('--prepare-only',action='store_true',help='Chỉ phân đoạn; có thể chuẩn bị trên CPU rồi chạy lại cùng output bằng CUDA.')
     args=parser.parse_args();select_device(args.device)
     if args.gt_masks and args.prepare_only:parser.error('--prepare-only không kết hợp --gt-masks')
     if any((args.out/d.name/'evaluation.json').exists() for d in args.scenes):
         parser.error('Output đã có kết quả 3D; chọn --out mới để giữ nguyên thí nghiệm đã hoàn tất.')
-    cfg=copy.deepcopy(load_config());cfg['segmentation']['use_scene_model']=False
+    cfg=copy.deepcopy(load_config(args.config));cfg['segmentation']['use_scene_model']=False
     cfg['reconstruction']['iterations']=args.iterations
     if args.gt_masks:cfg['reconstruction']['rgb_rim_constraints']=False
     results=read_json(args.out/'summary.json') if (args.out/'summary.json').exists() else {}

@@ -137,8 +137,10 @@ class StudioTests(unittest.TestCase):
             def track(self,*args): raise ValueError('tracking lost')
         self.window.camera = Camera(); self.window.tracker = Tracker()
         self.window.pose = orbit_pose(0)
+        self.window.capture_policy.stable_since=time.time()-10
         self.window.update_frame(); self.window.capture()
         self.assertIsNone(self.window.pose)
+        self.assertIsNone(self.window.capture_policy.stable_since)
         self.assertEqual(self.window.records,[])
 
     def wait_for_segmentation(self):

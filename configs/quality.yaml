@@ -1,0 +1,12 @@
+# Experimental higher-resolution preset; not validated as more accurate.
+# Scene9, 600 steps: mean surface 8.29 mm vs default 7.54 mm. See README.
+base_config: default.yaml
+reconstruction:
+  grid_resolution: 48
+  fine_grid_resolution: 96
+  image_size: 256
+  fine_image_size: 384
+  iterations: 2500
+  learning_rate: 0.0005
+  learning_rate_end_ratio: 0.1
+  gradient_clip_norm: 1.0

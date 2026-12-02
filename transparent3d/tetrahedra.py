@@ -5,8 +5,8 @@ import torch
 
 class Tetrahedra:
     def __init__(self, resolution, device='cpu'):
-        if not 6 <= resolution <= 64:
-            raise ValueError('Độ phân giải tứ diện cần 6–64.')
+        if not 6 <= resolution <= 96:
+            raise ValueError('Độ phân giải tứ diện cần 6–96; mức cao cần đủ VRAM.')
         self.resolution = resolution
         axis = torch.linspace(-1., 1., resolution+1, device=device)
         self.points = torch.stack(torch.meshgrid(axis, axis, axis, indexing='ij'), -1).reshape(-1, 3)
@@ -19,9 +19,29 @@ class Tetrahedra:
         self.cells = (base[:, None, None]+offsets[pattern]).reshape(-1, 4)
         local = list(combinations(range(4), 2))
         self.local_edges = torch.tensor(local, device=device)
-        edges = self.cells[:, self.local_edges].reshape(-1, 2).sort(-1).values
-        self.edges, inverse = torch.unique(edges, dim=0, return_inverse=True)
-        self.cell_edges = inverse.reshape(-1, 6)
+        # A regular Freudenthal grid has seven positive edge directions. Build
+        # each edge once instead of materialising/sorting 36 pairs per cube.
+        directions=torch.tensor([[0,0,1],[0,1,0],[0,1,1],[1,0,0],[1,0,1],[1,1,0],[1,1,1]],device=device)
+        sizes=n-directions;counts=sizes.prod(1);starts=torch.cat((counts.new_zeros(1),counts.cumsum(0)[:-1]))
+        edges=torch.empty((int(counts.sum()),2),device=device,dtype=torch.long)
+        for i in range(7):
+            xyz=torch.cartesian_prod(*[torch.arange(int(v),device=device) for v in sizes[i]])
+            low=xyz[:,0]*n*n+xyz[:,1]*n+xyz[:,2];begin=int(starts[i]);end=begin+len(low)
+            edges[begin:end,0]=low
+            edges[begin:end,1]=low+directions[i,0]*n*n+directions[i,1]*n+directions[i,2]
+        corners=torch.tensor([[0,0,0],[0,0,1],[0,1,0],[0,1,1],[1,0,0],[1,0,1],[1,1,0],[1,1,1]],device=device)
+        pairs=corners[pattern[:,self.local_edges]]
+        lower=pairs.amin(2);direction=pairs.amax(2)-lower
+        kinds=direction[...,0]*4+direction[...,1]*2+direction[...,2]-1
+        cell_edges=torch.empty((len(base),6,6),device=device,dtype=torch.long)
+        for tetrahedron in range(6):
+            for edge in range(6):
+                kind=int(kinds[tetrahedron,edge]);xyz=origins+lower[tetrahedron,edge]
+                cell_edges[:,tetrahedron,edge]=starts[kind]+(xyz[:,0]*sizes[kind,1]+xyz[:,1])*sizes[kind,2]+xyz[:,2]
+        # Preserve the exact old lexicographic edge order/checkpoint geometry.
+        order=torch.argsort(edges[:,0]*len(self.points)+edges[:,1]);self.edges=edges[order]
+        inverse=torch.empty_like(order);inverse[order]=torch.arange(len(order),device=device)
+        self.cell_edges=inverse[cell_edges.reshape(-1,6)]
         table = torch.full((16, 6), -1, dtype=torch.long, device=device)
         count = torch.zeros(16, dtype=torch.long, device=device)
         for code in range(1, 15):

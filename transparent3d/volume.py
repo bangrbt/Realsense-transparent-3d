@@ -19,6 +19,9 @@ def fit_volume(scene,training,center,scale,device,cancelled=None):
         uv=cam[:,:2]/cam[:,2:]*world.new_tensor([scene.K[0,0],scene.K[1,1]])+world.new_tensor([scene.K[0,2],scene.K[1,2]])
         h,w=v.mask.shape;coordinates=uv/world.new_tensor([w-1,h-1])*2-1
         in_view=(coordinates.abs()<=1).all(1)&(cam[:,2]>.05)
+        if v.valid_mask is not None:
+            in_view&=F.grid_sample(torch.tensor(v.valid_mask,device=device,dtype=torch.float32)[None,None],
+                coordinates[None,None],mode='nearest',align_corners=True)[0,0,0]>.5
         expanded=cv2.dilate(np.uint8(v.mask>0),np.ones((5,5),np.uint8))
         image=torch.tensor(expanded,device=device,dtype=torch.float32)
         inside=F.grid_sample(image[None,None],coordinates[None,None],align_corners=True)[0,0,0]>.5

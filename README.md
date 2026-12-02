@@ -68,7 +68,7 @@ cd /home/anhbang/XLA_ML
 1. Đặt bán kính/chiều cao vùng quét đủ chứa **toàn bộ** vật hoặc nhóm vật. Chuẩn bị bàn đục phẳng và nền tĩnh có họa tiết: sách, hộp, giấy có chữ ở ngoài vùng vật. Không cần bảng marker. Nền ít texture hoặc nền cũng bằng kính không phù hợp với chế độ cầm tay.
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
 3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Nhấn **Space một lần** để lưu góc đầu và bật tự quét. Máy tự chọn ảnh rõ, pose ổn định và hướng mới; **A** bật/tạm dừng tự quét, Space vẫn chụp từng góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
-4. Thu khoảng 50 góc, chia ít nhất hai độ cao và có ảnh từ phía trên. Mỗi góc nên khác rõ ràng, khoảng 10–15°. Thường xuyên quay lại vùng nhìn ban đầu để tái định vị vào anchor. Nếu mất dấu, quay camera về góc trước, không xoay vật để thay thế.
+4. Thu khoảng **72 góc: ba vòng 20° / 40° / 60°, mỗi vòng 24 phương vị**, rồi bổ sung góc khó nếu cần. Di chuyển vị trí camera quanh vật, không chỉ xoay camera tại chỗ. Dừng nhẹ 0,3–0,5 giây mỗi góc. Quay lại vùng nhìn đầu để kiểm tra khép vòng; nếu mất dấu, quay về góc trước, không xoay vật để thay thế.
 5. Có thể bấm thẳng **Tái tạo**: mặc định chương trình tự chọn vật trong ROI, đặt viền theo RGB-D đa góc rồi tối ưu 3D, **không yêu cầu đánh nhãn hoặc huấn luyện GlassMaskNet trước**. Muốn xem viền trước, vào tab **Phân đoạn và gán nhãn**, bấm **Tự phân đoạn toàn bộ ảnh**. Các tác vụ chạy ở luồng nền. **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** là công cụ sửa tùy chọn; nhãn đã xác nhận được giữ nguyên.
 6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
 
@@ -124,6 +124,51 @@ Chỉ silhouette từ các camera nhìn xuống có thể cho phép một phần
 Tracker loại toàn bộ vùng chiếu của thể tích vật trước khi tạo landmark. Matching hai chiều, RANSAC, kiểm tra phân bố inlier, lỗi chiếu và bước nhảy pose lọc các nghiệm kém. So sánh anchor với keyframe gần nhất phát hiện một số trường hợp trôi khi khép vòng. Khi tái tạo có thể tối ưu pose graph ngoại tuyến trên nền đục: SIFT hai chiều, ORB bổ sung khi thiếu texture, RANSAC 3D/PnP và tối ưu SE(3) robust, cố định frame bàn trống. Các matching dự trữ dùng chọn/kiểm tra cạnh và quyết định chấp nhận; đây là validation nội bộ, không phải ground truth độc lập. Pose cầm tay vẫn có sai số và drift; độ chính xác phải đo bằng mẫu chuẩn độc lập.
 
 Giao diện không lưu pose cũ khi tracking thất bại, không tiếp tục phiên cầm tay sau khi mất trạng thái tracker, không ghép camera khác nội tại hoặc hệ tọa độ robot khác. Có thể mở phiên cũ để gán nhãn/tái tạo; muốn chụp tiếp sau ngắt camera cầm tay, tạo phiên mới.
+
+## Thu dữ liệu D455 để cải thiện hình dạng
+
+Hình tham chiếu TransCG là dữ liệu máy quét, có cả gá marker; không phải sản phẩm D455 đã được khôi phục. Trong hai cảnh công khai đã thử, camera thiếu khoảng 170–203° phương vị; các mặt không nhìn thấy không được xác định duy nhất bởi silhouette. Chỉ tăng iterations không bù được mask thiếu, pose sai hoặc mặt khuất ([giới hạn visual hull](https://doi.org/10.1006/cviu.1996.0508)).
+
+Quy trình nên bắt đầu bằng **một vật mỗi phiên**:
+
+1. Đặt vật trên bàn phẳng, mờ, có giấy họa tiết cố định quanh ngoài ROI để tracker bám nền. Dọn vật chuyển động và giữ ánh sáng tản đều, không có nắng/đốm sáng gắt. Không cần bảng ArUco.
+2. Bắt đầu với cự ly khoảng **0,6–0,8 m đến tâm vùng quét** và kiểm tra depth nền đục. D455 có Min-Z khoảng 52 cm ở độ phân giải lớn nhất; RGB tối đa 1280×800 ([thông số hãng](https://www.realsenseai.com/products/real-sense-depth-camera-d455f/)). Vật nhỏ có thể chỉ cao 120–150 pixel ở cự ly này: phóng to ảnh không sinh thêm chi tiết thật, không cam kết sai số 1 mm.
+3. Chọn ROI đủ bao vật, chừa vài cm; tránh vùng quá rộng hút nền. Đặt ROI trước khi chọn tâm bàn trống. Bàn trống phải thật sự chưa có vật mục tiêu. Sau khi khởi tạo mới đặt vật vào tâm, giữ nguyên vật và nền.
+4. Ba vòng elevation 20° / 40° / 60° là **nâng/hạ vị trí camera**, không chỉ cúi/ngửa ống kính. Mỗi vòng đi đủ 360°, khoảng 15° mỗi hướng. Ví dụ tâm vùng cao 10 cm, khoảng cách đến camera 65 cm: camera cao hơn bàn khoảng 32 / 52 / 66 cm. Luôn hướng camera về vật, giữ trọn ROI trong ảnh.
+5. Bấm Space ở góc đầu rồi để tự quét chọn ảnh ổn định, nét trong ROI và ô góc mới. Thông báo hiện **phủ x/72** và góc còn thiếu. Bấm A để tạm dừng; có thể bổ sung ảnh miệng/quai/cổ bằng Space ở hướng khác. 72 ô là hướng dẫn phủ góc, không phải bảo đảm chính xác 3D.
+6. Kết thúc bằng quay về góc đầu để kiểm tra khép vòng. Nếu đã ngắt tracker/camera, thu phiên mới; không ghép thêm ảnh vào hệ tọa độ cũ. Giữ RGB/raw depth/nhãn cũ để đối chiếu.
+7. Đo độc lập chiều cao, đường kính ngoài và miệng/đáy để đánh giá. Không scale mesh theo số đo rồi gọi đó là độ chính xác. Phân biệt đường kính miệng với kích thước hộp bao. Silhouette chưa xác nhận hốc trong hoặc độ dày thành kính.
+
+Camera mặc định warm-up 60 frame rồi khóa exposure/white balance RGB ở giá trị đo được; khôi phục điều khiển cũ khi ngắt. Exposure lưu theo **giá trị SDK gốc**, không giả định đơn vị microsecond. Tự quét đợi camera ổn định khoảng 0,25 giây và kiểm tra Laplacian trong ROI. Độ nét phụ thuộc texture nên đây vẫn là chỉ báo, không phải bộ chứng nhận ảnh/vật đúng.
+
+Kiểm tra dữ liệu trước khi tối ưu (chỉ đọc; không cần nhãn):
+
+```bash
+.venv/bin/python project.py capture-report data/scans/TEN_PHIEN --out outputs/kiem_tra_thu_data
+# Có pose hiệu chỉnh thì thêm --pose-file DUONG_DAN/refined_frames.json.
+```
+
+Output gồm `capture_report.json`, `views.csv` và `capture_plan.png`: thiếu phía/vòng nào, vùng quét bị cắt, ít nét hoặc ít depth nền. Phiên ly 54 ảnh hiện có phủ 17 / 20 / 4 ô ở ba vòng; ưu tiên bổ sung dữ liệu vòng cao trong **một phiên mới liên tục**.
+
+Preset **thử nghiệm độ phân giải cao**, không dùng làm mặc định:
+
+```bash
+.venv/bin/python project.py studio --device cuda --config configs/quality.yaml
+```
+
+Preset kế thừa `default.yaml`, tăng lưới tinh lên 96 và ảnh loss lên 384, dùng learning rate giảm dần cùng giới hạn gradient. Nó cần thêm thời gian/VRAM; độ phân giải cao vẫn không sửa được pose/mask sai hoặc mặt chưa quan sát. Lưới dựng từ bảy hướng cạnh để giảm bộ nhớ, giữ nguyên thứ tự cạnh của phiên bản trước cho xuất checkpoint. Pixel được đánh dấu chưa biết/bị che có thể bỏ khỏi loss và bằng chứng depth thay vì bị coi là nền; thử tách lưới từng vật hiện chưa đủ cải thiện để làm mặc định.
+
+Kiểm chứng TransCG scene9 với cùng mask tự động, cùng 600 bước, pose metric do nhà phát hành cung cấp, không ICP/scale theo mesh chuẩn:
+
+| Thiết lập | Sai số bề mặt đối xứng trung bình | P95 | F-score tại 5 mm |
+|---|---:|---:|---:|
+| Mặc định, lưới tinh 64 | 7,54 mm | 23,89 mm | 50,07% |
+| Thử nghiệm lưới tinh 96, giảm LR/clip gradient | 8,29 mm | 28,89 mm | 48,76% |
+| Chẩn đoán dùng mask chuẩn nhà phát hành, lưới 64 | 5,87 mm | 17,19 mm | 58,30% |
+
+Do sai số tăng, bản 96 **không được chọn thay bản đang dùng**. Thử nghiệm này đồng thời đổi lưới, ảnh loss và lịch learning rate; chưa tách được tác động từng tham số. Hàng mask chuẩn chỉ giúp chẩn đoán giới hạn hình học, **không phải kết quả tự phân đoạn**. Mesh chuẩn gồm cả gá, nên không coi đây là sai số riêng phần kính. Đầu vào nguồn của các lần chạy được hash và giữ nguyên; output đặt riêng trong `outputs/reconstruction_upgrade_20261203/`. Studio cũng yêu cầu kiểm tra hình học khi thiếu phủ quanh vật hoặc thiếu các độ cao, kể cả khi IoU cao.
+
+Thu khoảng 72 ảnh của một vật là học **hình học theo phiên**, khác với huấn luyện GlassMaskNet để phân đoạn vật mới. Huấn luyện mạng riêng cần nhiều vật/nền/ánh sáng và nhãn đúng; không tự biến mask chưa kiểm tra thành GT. Chia train/validation/test theo **vật thật**, không rải ảnh cùng vật sang hai tập. Không khẳng định tổng quát sang vật bất kỳ chỉ từ một chai.
 
 ## RGB, RGB-D và độ chính xác hình học
 

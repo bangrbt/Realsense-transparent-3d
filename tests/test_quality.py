@@ -6,6 +6,17 @@ from transparent3d.geometry import orbit_pose
 
 
 class ReconstructionQualityTests(unittest.TestCase):
+    def test_high_iou_does_not_hide_missing_camera_coverage(self):
+        views={'train':{'iou':.99,'split':'train'},'test':{'iou':.98,'split':'held_out_view'}}
+        for capture in [{'azimuth_coverage_adequate':False,'multiple_elevations':True},
+                        {'azimuth_coverage_adequate':True,'multiple_elevations':False}]:
+            result=reconstruction_quality(views,False,False,capture_information=capture)
+            self.assertEqual(result['status'],'needs_review');self.assertTrue(result['reasons'])
+        result=reconstruction_quality(views,False,False,
+            capture_information={'azimuth_coverage_adequate':True,'multiple_elevations':True})
+        self.assertEqual(result['status'],'silhouette_checks_passed')
+        self.assertFalse(result['metric_accuracy_verified'])
+
     def test_heldout_capture_ids_do_not_change_when_poses_or_validity_change(self):
         views=[SimpleNamespace(sequence_index=i,pose=orbit_pose(i*.3)) for i in range(20)]
         def test_ids(items):return [items[i].sequence_index for i in geometry_view_split(items,5)[1]]

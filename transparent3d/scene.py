@@ -22,6 +22,7 @@ class View:
     pose_quality: dict = field(default_factory=dict)
     sequence_index: int | None = None
     depth_m: np.ndarray | None = None
+    valid_mask: np.ndarray | None = None  # Observed pixels; occluded regions can be unknown.
 
 
 @dataclass
@@ -31,6 +32,7 @@ class Scene:
     radius: float
     height: float
     pose_refinement: dict = field(default_factory=dict)
+    geometry_bounds: tuple | None = None  # Training-derived local center/half-extent, never CAD.
 
 
 def intrinsics_matrix(data):

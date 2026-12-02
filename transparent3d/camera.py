@@ -2,6 +2,42 @@
 import numpy as np
 
 
+class ColorControlLock:
+    """Lock measured exposure/WB after warm-up; restore the previous controls."""
+    def __init__(self,sensor,options):
+        self.sensor=sensor;self.options=options;self.saved={}
+        for name in ['enable_auto_exposure','exposure','enable_auto_white_balance','white_balance']:
+            option=getattr(options,name)
+            if sensor.supports(option) and not sensor.is_option_read_only(option):
+                self.saved[name]=float(sensor.get_option(option))
+
+    def warmup(self):
+        for name in ['enable_auto_exposure','enable_auto_white_balance']:
+            if name in self.saved:self.sensor.set_option(getattr(self.options,name),1.)
+
+    def lock(self):
+        report={}
+        for automatic,value,key in [('enable_auto_exposure','exposure','color_exposure_sdk_value'),
+                                     ('enable_auto_white_balance','white_balance','white_balance_kelvin')]:
+            locked=automatic in self.saved and value in self.saved
+            if locked:
+                measured=float(self.sensor.get_option(getattr(self.options,value)))
+                self.sensor.set_option(getattr(self.options,automatic),0.)
+                self.sensor.set_option(getattr(self.options,value),measured);report[key]=measured
+            report[value+'_locked']=locked
+        report['exposure_unit']='native SDK control units; not assumed to be microseconds'
+        return report
+
+    def restore(self):
+        for automatic,value in [('enable_auto_exposure','exposure'),('enable_auto_white_balance','white_balance')]:
+            try:
+                if value in self.saved:
+                    if automatic in self.saved:self.sensor.set_option(getattr(self.options,automatic),0.)
+                    self.sensor.set_option(getattr(self.options,value),self.saved[value])
+                if automatic in self.saved:self.sensor.set_option(getattr(self.options,automatic),self.saved[automatic])
+            except RuntimeError:pass  # Device may already be disconnected.
+
+
 def devices():
     import pyrealsense2 as rs
     result = []
@@ -16,6 +52,7 @@ class RealSenseCamera:
     def __init__(self, options):
         self.options = options; self.pipeline = None; self.intrinsics = None
         self.depth_filters=None
+        self.color_controls=None;self.capture_controls={}
 
     def start(self):
         import pyrealsense2 as rs
@@ -43,10 +80,19 @@ class RealSenseCamera:
                 spatial.set_option(rs.option.filter_smooth_delta,20)
                 spatial.set_option(rs.option.holes_fill,0)
                 self.depth_filters=(rs.disparity_transform(True),spatial,rs.disparity_transform(False))
-            for _ in range(8): pipeline.wait_for_frames(5000)
+            if self.options.get('lock_color_controls',False):
+                self.color_controls=ColorControlLock(profile.get_device().first_color_sensor(),rs.option)
+                self.color_controls.warmup()
+            for _ in range(int(self.options.get('warmup_frames',8))):pipeline.wait_for_frames(5000)
+            if self.color_controls:
+                self.capture_controls=self.color_controls.lock()
+                for _ in range(8):pipeline.wait_for_frames(5000)
+                self.intrinsics['capture_controls']=dict(self.capture_controls)
         except Exception:
-            try: pipeline.stop()
-            except RuntimeError: pass
+            if self.pipeline is not None:self.stop()
+            else:
+                try:pipeline.stop()
+                except RuntimeError:pass
             raise
         return self.intrinsics
 
@@ -60,6 +106,7 @@ class RealSenseCamera:
         raw=np.asanyarray(depth.get_data()).copy()
         result={'color': np.asanyarray(color.get_data()).copy(),'depth':raw,
                 'frame_number': int(color.get_frame_number()), 'timestamp_ms': float(color.get_timestamp())}
+        if self.capture_controls:result['capture_controls']=dict(self.capture_controls)
         if self.depth_filters:
             filtered=depth
             for operation in self.depth_filters:filtered=operation.process(filtered)
@@ -70,6 +117,8 @@ class RealSenseCamera:
         return result
 
     def stop(self):
+        if self.color_controls:self.color_controls.restore();self.color_controls=None
+        self.capture_controls={}
         self.depth_filters=None
         if self.pipeline is not None:
             pipeline, self.pipeline = self.pipeline, None
