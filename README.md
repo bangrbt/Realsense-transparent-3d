@@ -2,6 +2,8 @@
 
 Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3. Phần mềm xử lý nhiều hình dạng; độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
 
+Đây là đồ án môn **Xử lý ảnh và Thị giác robot**. Trọng tâm là giải thích và kiểm chứng từng bước xử lý ảnh, hình học camera, hệ tọa độ và nguồn pose. Chỉ giữ mô hình tự triển khai và trọng số do dự án tự huấn luyện: GlassMaskNet học từ khởi tạo ngẫu nhiên; ObjectSDF được tối ưu riêng cho từng cảnh. Không tải hoặc tích hợp mô hình/trọng số huấn luyện sẵn từ bên ngoài. Dữ liệu công khai phục vụ huấn luyện và đánh giá được ghi nguồn riêng, không phải mô hình tải sẵn.
+
 ```mermaid
 flowchart LR
   A[D455: RGB và depth nền đục] --> B[ORB nền → matching → PnP/RANSAC]
