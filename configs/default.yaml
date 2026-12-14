@@ -1,60 +1,86 @@
-# Cấu hình hệ thống Tái tạo 3D Vật thể Trong suốt với Intel RealSense D455
-
+# Project models are implemented locally and initialized randomly.
+device: cuda
+allow_estimated_poses: false # Không dùng pose suy từ depth một ảnh như thể đã hiệu chuẩn
 camera:
-  width: 848                  # Độ phân giải chuẩn tối ưu cho cả D455 và D435i (848x480 @ 30Hz)
-  height: 480
+  width: 1280
+  height: 720
   fps: 30
-  preferred_model: "auto"     # "auto", "d455", hoặc "d435i"
-  enable_ir: true             # Thu kênh hồng ngoại để phân tích đặc trưng & Stereo IR
-  enable_stereo_ir: true      # Thu đồng thời cặp Left IR + Right IR cho Fast-FoundationStereo
-  emitter_enabled: 1          # 1: Bật đèn chiếu chấm IR khi xem, tự nháy tắt khi chụp kính
-  visual_preset: "default"    # "default", "high_accuracy", "high_density"
-  min_optimal_dist_m: 0.48    # Tự động điều chỉnh: D455 (0.48-0.92m), D435i (0.24-0.62m)
-  max_optimal_dist_m: 1.00
-  apply_post_filters: false
-
-board:
-  type: "aruco_ring"          # "aruco_ring" (khuyên dùng cho vật trong suốt) hoặc "charuco"
-  dict_name: "DICT_4X4_50"
-  grid_x: 5                   # Lưới 5x7 vừa khít khổ giấy A4
-  grid_y: 7
-  marker_length_m: 0.028      # Cạnh mỗi mã ArUco = 28 mm (2.8 cm)
-  marker_sep_m: 0.008         # Khoảng cách giữa các mã = 8 mm
-  # Với lưới 5x7, bỏ vùng trung tâm 3x3 (x=1..3, y=2..4) làm vùng đặt vật trong suốt đường kính ~10cm
-  inner_empty_cols: [1, 2, 3]
-  inner_empty_rows: [2, 3, 4]
-  min_markers_for_pose: 4
-  roi_radius_m: 0.075         # Bán kính vùng hình trụ chứa vật thể ở tâm bảng (7.5 cm)
-  roi_z_min_m: 0.002          # Cắt bỏ mặt phẳng bảng (trên mặt bảng 2 mm)
-  roi_z_max_m: 0.240          # Chiều cao tối đa của vật thể (24 cm)
-
-features:
-  specular_v_thresh: 215      # Ngưỡng độ sáng V (HSV) phát hiện điểm lóa phản xạ trên kính/nhựa
-  specular_s_thresh: 45       # Ngưỡng độ bão hòa S thấp tại điểm lóa
+  warmup_frames: 60
+  lock_color_controls: true # Khóa giá trị exposure/WB đã đo sau warm-up; khôi phục khi ngắt camera
+  spatial_depth_filter: true # Lọc disparity/spatial khi đọc; giữ raw, không lấp lỗ hoặc tái dùng frame cũ
+workspace:
+  radius_m: 0.15
+  height_m: 0.30
+capture:
+  auto_after_first_view: true # Space chụp đầu, sau đó tự chọn góc; A bật/tạm dừng
+  max_views: 120
+  interval_s: 0.7
+  min_angle_deg: 6
+  prefer_coverage_cells: true
+  reject_clipped_workspace: true
+  azimuth_sectors: 24
+  elevation_levels_deg: [20, 40, 60]
+  elevation_tolerance_deg: 10
+  min_sharpness: 20
+  max_speed_m_s: 0.03
+  max_angular_speed_deg_s: 3
+  stationary_dwell_s: 0.25
+pose_refinement:
+  enabled: true
+  exclude_workspace: true # Pose nền không phụ thuộc mask vật hoặc nhãn tay; loại toàn thể tích ROI
+  feature_count: 2500
+  require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
+segmentation:
+  automatic_rgbd: true # Chọn vật đa góc từ depth, sau đó đặt viền theo RGB; không cần nhãn tay
+  selection_resolution: 80
+  depth_consensus: 0.75
+  silhouette_consensus: 0.7
+  boundary_search_px: 12
+  graphcut_iterations: 5
+  use_scene_model: false # Mặc định dùng RGB-D không cần nhãn; bật tùy chọn GUI để dùng mạng riêng của phiên
   canny_low: 35
   canny_high: 110
-  depth_jump_thresh_m: 0.035  # Ngưỡng nhảy vọt chiều sâu tại biên khúc xạ (3.5 cm)
-  plane_tol_m: 0.012          # Sai số mặt phẳng bàn (1.2 cm)
-
-depth_restoration:
-  hf_model_id: "depth-anything/Depth-Anything-V2-Base-hf"
-  sam2_model_id: "facebook/sam2.1-hiera-small"
-  use_sam2: true
-  use_stereo_ir_foundation: true
-  device: "cuda"              # Tự động fallback về "cpu" nếu không có GPU
-  ransac_iters: 300
-  ransac_inlier_thresh_m: 0.015
-  boundary_blend_px: 5        # Làm mượt biên chuyển tiếp giữa Depth D455/D435i và Depth khôi phục
-
+  difference_threshold: 18
+  min_area: 100
+  closing_size: 5
+  projected_background: true # Tái chiếu nền đục RGB-D, loại toàn bộ thể tích vật
+  background_model: rgbd
+  adaptive_threshold: true
+  # No checkpoint is loaded unless explicitly selected by the user.
 reconstruction:
-  voxel_length_m: 0.0012      # Kích thước voxel TSDF độ phân giải cao = 1.2 mm
-  sdf_trunc_m: 0.010          # Ngưỡng cắt SDF = 10 mm giữ chi tiết quai cốc / gân chai
-  depth_max_m: 1.35
-  use_visual_hull: true       # Dựng từ đường bao đa góc, depth chỉ tinh chỉnh khi có đối chứng
-  visual_hull_min_views_ratio: 0.90
-  smooth_iterations: 8        # Làm mượt lưới tam giác Taubin (giữ nguyên thể tích milimét)
-
-live_scan:
-  min_object_pixels: 120      # Chỉ lưu khi tách được đủ điểm ảnh vật trong vùng chọn
-  min_sharpness: 12           # Phương sai Laplacian tối thiểu trong vùng vật
-  max_silhouette_border_fraction: 0.15  # Loại mặt nạ bị cắt/lệch, không dùng để gọt các góc khác
+  grid_resolution: 48
+  image_size: 192
+  iterations: 1200
+  learning_rate: 0.001
+  batch_views: 3
+  alpha_start: 1.2
+  alpha_end: 1.0
+  decay_fraction: 0.65
+  eikonal_weight: 0.02
+  contour_weight: 0.1
+  seed: 17
+  crop_to_volume: true # Giữ chi tiết vật nhỏ; chiếu đúng K của vùng chứa toàn lưới
+  holdout_stride: 5 # ≥10 views: mỗi góc thứ 5 chỉ dùng đánh giá
+  fine_grid_resolution: 64
+  fine_image_size: 256
+  refine_after_fraction: 0.5
+  frequency_bands: 4
+  hidden_width: 128
+  focus_foreground: true
+  normalize_mask_loss: true
+  workspace_bounds: true
+  select_best_training: true
+  normal_weight: 0.03
+  optimise_estimated_poses: true # Tự bỏ qua pose đã hiệu chuẩn / pose robot
+  pose_prior_weight: 0.01
+  support_plane_weight: 0.1 # Vật đặt trên bàn đã khởi tạo, world z=0
+  auto_bounds: true # Chỉ dùng silhouette train để thu hẹp thể tích, không theo lớp vật
+  hull_initialization_steps: 300 # Khởi tạo SDF theo visual hull của cảnh, không dùng CAD
+  depth_weight: 0.05 # Chỉ depth qua kiểm tra đa góc; bỏ qua nếu không đủ bằng chứng
+  rgb_rim_constraints: true # Chỉ dùng vành tròn trên cùng khi nhiều góc RGB xác nhận; không ép mọi vật thành trụ
+training:
+  image_size: 96
+  batch_size: 16
+  learning_rate: 0.001
+  epochs: 30
+  seed: 17

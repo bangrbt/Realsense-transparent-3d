@@ -1,21 +1,23 @@
-# Publish only the source and files needed to install and test it.
+# Only project source and installation metadata are published.
 /*
 !/.gitignore
 !/README.md
+!/AGENTS.md
+!/project.py
 !/requirements.txt
-!/src/
-!/scripts/
+!/transparent3d/
 !/configs/
 !/tests/
+!/scripts/
+!/docs/
 !/.github/
-
-# Generated files inside source directories.
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
+.mypy_cache/
+*.desktop
+*.tmp
+*.bak
+.env*
 *.log
-.DS_Store
-.env
-.env.*
