@@ -14,7 +14,7 @@ import torch
 
 from transparent3d.config import FitConfig
 from transparent3d.geometry import orbit_pose, validate_pose
-from transparent3d.networks import ObjectSDF, GlassMaskNet, eikonal_loss
+from transparent3d.networks import Transparent3DSDF, Transparent3DMaskNet, eikonal_loss
 from transparent3d.rendering import hard_silhouette, soft_silhouette, project_vertices
 from transparent3d.tetrahedra import Tetrahedra
 from transparent3d.reconstruction import mask_mse, reconstruct, mesh_from_checkpoint
@@ -102,7 +102,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(cfg.alpha(0), 3.); self.assertEqual(cfg.alpha(25), 2.); self.assertEqual(cfg.alpha(50), 1.)
 
     def test_our_image_network_can_learn_without_external_backbone(self):
-        torch.manual_seed(12); model = GlassMaskNet()
+        torch.manual_seed(12); model = Transparent3DMaskNet()
         image = torch.rand(2, 5, 31, 45); target = torch.zeros(2, 1, 31, 45); target[:, :, 5:25, 10:35] = 1
         logits = model(image); self.assertEqual(logits.shape, target.shape)
         loss = segmentation_loss(logits, target); loss.backward()
@@ -163,7 +163,7 @@ class CoreTests(unittest.TestCase):
             self.assertGreater(float(label.mean()),.25)
 
     def test_sdf_initialization_and_checkpoint_surface_roundtrip(self):
-        model = ObjectSDF(.25)
+        model = Transparent3DSDF(.25)
         points = torch.tensor([[.3, .4, 0.], [.6, 0, .8]])
         sdf, delta = model(points)
         torch.testing.assert_close(sdf, points.norm(dim=-1)-.8)
@@ -230,7 +230,7 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(report['pretrained_weights_used'])
             self.assertFalse(report['joint_pose_corrections']['applied'])
             self.assertTrue(mesh.is_watertight())
-            restored = mesh_from_checkpoint(Path(folder)/'scene_sdf.pt', 10)
+            restored = mesh_from_checkpoint(Path(folder)/'transparent3d_scene_sdf.pt', 10)
             np.testing.assert_allclose(np.asarray(restored.vertices), np.asarray(mesh.vertices), atol=1e-8)
 
 
@@ -287,7 +287,7 @@ class CoreTests(unittest.TestCase):
             mesh,report=reconstruct(Scene(K,views,.065,.14),config,'cpu',folder)
             self.assertEqual(report['mesh_grid_resolution'],12)
             self.assertGreaterEqual(report['selected_iteration'],40)
-            restored=mesh_from_checkpoint(Path(folder)/'scene_sdf.pt')
+            restored=mesh_from_checkpoint(Path(folder)/'transparent3d_scene_sdf.pt')
             np.testing.assert_allclose(np.asarray(restored.vertices),np.asarray(mesh.vertices),atol=1e-8)
             self.assertTrue(np.isfinite(np.asarray(mesh.vertices)).all())
             self.assertTrue((Path(folder)/'optimized_frames.json').is_file())

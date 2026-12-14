@@ -142,12 +142,12 @@ def classical_segment(bgr, roi, options, background=None, foreground=None, negat
 class LearnedSegmenter:
     def __init__(self, checkpoint, device):
         import torch
-        from transparent3d.networks import GlassMaskNet
+        from transparent3d.networks import Transparent3DMaskNet
         self.device = device
         state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-        if state.get('format') != GlassMaskNet.format_name or state.get('pretrained_weights_used') is not False:
-            raise ValueError('Chỉ nhận checkpoint GlassMaskNet được huấn luyện bởi dự án này.')
-        self.model = GlassMaskNet().to(device)
+        if state.get('format') != Transparent3DMaskNet.format_name or state.get('pretrained_weights_used') is not False:
+            raise ValueError('Chỉ nhận checkpoint Transparent3DMaskNet được huấn luyện bởi dự án này.')
+        self.model = Transparent3DMaskNet().to(device)
         self.model.load_state_dict(state['state_dict'], strict=True)
         self.model.eval()
         self.size = state['image_size']
@@ -171,7 +171,7 @@ class LearnedSegmenter:
         probability[y0:y1,x0:x1] = cv2.resize(prediction,(x1-x0,y1-y0))
         mask = np.uint8((probability>=self.probability_threshold)&(roi>0))*255
         mask=clean_scene_mask(mask,self.topology_prior)
-        return mask, {'method':'own_GlassMaskNet','checkpoint':self.checkpoint,
+        return mask, {'method':'own_Transparent3DMaskNet','checkpoint':self.checkpoint,
                       'data_origin':self.data_origin,
                       'probability_threshold':self.probability_threshold,
                       'topology_prior':self.topology_prior,

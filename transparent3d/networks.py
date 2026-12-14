@@ -15,7 +15,7 @@ class ImageBlock(nn.Module):
         return self.convolution(image)
 
 
-class GlassMaskNet(nn.Module):
+class Transparent3DMaskNet(nn.Module):
     """Small encoder/decoder written for this project; emits foreground logits.
 
     Five inputs: normalized RGB, Canny, and optional empty-background difference. There is no
@@ -43,7 +43,7 @@ class GlassMaskNet(nn.Module):
         return self.head(fine)
 
 
-class ObjectSDF(nn.Module):
+class Transparent3DSDF(nn.Module):
     """Scene-specific three-linear-layer field, SDF plus bounded grid displacement.
 
     Fourier coordinates and sphere residual initialization are documented

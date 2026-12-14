@@ -1,4 +1,4 @@
-"""Train our own GlassMaskNet from random weights on documented ground truth."""
+"""Train our own Transparent3DMaskNet from random weights on documented ground truth."""
 from pathlib import Path
 import csv
 import hashlib
@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader
 
 from transparent3d.config import select_device
-from transparent3d.networks import GlassMaskNet
+from transparent3d.networks import Transparent3DMaskNet
 from transparent3d.segmentation import feature_tensor, roi_bounds
 from transparent3d.scene import read_json, write_json
 
@@ -174,7 +174,7 @@ def train_mask_model(output, config, device_name, synthetic_count=None, dataset=
     if not len(training) or not len(validation):
         raise ValueError('Cần cả tập train và validation khác rỗng.')
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == 'cuda' else []):
-        torch.manual_seed(seed); model = GlassMaskNet().to(device)
+        torch.manual_seed(seed); model = Transparent3DMaskNet().to(device)
     generator = torch.Generator().manual_seed(seed)
     loader = DataLoader(training, batch_size=config.get('batch_size', 16), shuffle=True, generator=generator)
     val_loader = DataLoader(validation, batch_size=config.get('batch_size', 16))
@@ -212,7 +212,7 @@ def train_mask_model(output, config, device_name, synthetic_count=None, dataset=
         if progress: progress(epoch+1, int(config['epochs']), score)
     with output.with_suffix('.csv').open('w', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(history[0])); writer.writeheader(); writer.writerows(history)
-    report = {'model': 'own_GlassMaskNet', 'pretrained_weights_used': False, 'device': str(device),
+    report = {'model': 'own_Transparent3DMaskNet', 'pretrained_weights_used': False, 'device': str(device),
               'data_origin': data_origin, 'split': split, 'best_validation_iou': best,
               'training_samples': len(training), 'validation_samples': len(validation), 'settings': config}
     write_json(output.with_suffix('.json'), report)

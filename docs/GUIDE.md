@@ -6,7 +6,7 @@ Các lệnh bên dưới chạy từ thư mục gốc dự án. Xem [bắt đầ
 
 Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3. Phần mềm xử lý nhiều hình dạng; độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
 
-Đây là đồ án môn **Xử lý ảnh và Thị giác robot**. Trọng tâm là giải thích và kiểm chứng từng bước xử lý ảnh, hình học camera, hệ tọa độ và nguồn pose. Chỉ giữ mô hình tự triển khai và trọng số do dự án tự huấn luyện: GlassMaskNet học từ khởi tạo ngẫu nhiên; ObjectSDF được tối ưu riêng cho từng cảnh. Không tải hoặc tích hợp mô hình/trọng số huấn luyện sẵn từ bên ngoài. Dữ liệu công khai phục vụ huấn luyện và đánh giá được ghi nguồn riêng, không phải mô hình tải sẵn.
+Đây là đồ án môn **Xử lý ảnh và Thị giác robot**. Trọng tâm là giải thích và kiểm chứng từng bước xử lý ảnh, hình học camera, hệ tọa độ và nguồn pose. Chỉ giữ mô hình tự triển khai và trọng số do dự án tự huấn luyện: Transparent3DMaskNet học từ khởi tạo ngẫu nhiên; Transparent3DSDF được tối ưu riêng cho từng cảnh. Không tải hoặc tích hợp mô hình/trọng số huấn luyện sẵn từ bên ngoài. Dữ liệu công khai phục vụ huấn luyện và đánh giá được ghi nguồn riêng, không phải mô hình tải sẵn.
 
 ```mermaid
 flowchart LR
@@ -16,7 +16,7 @@ flowchart LR
   G --> P
   A --> C[Depth lỗi + điểm nhô mặt bàn → đồng thuận đa góc → GrabCut RGB]
   C --> M[Silhouette từng góc]
-  P --> S[ObjectSDF + biến dạng lưới tứ diện]
+  P --> S[Transparent3DSDF + biến dạng lưới tứ diện]
   M --> S
   S --> R[Renderer silhouette PyTorch tự viết]
   R --> L[Envelope MSE + Eikonal + ràng buộc bề mặt]
@@ -35,8 +35,8 @@ Q. Qiao và cộng sự, **TORM: Transparent Objects Reconstruction and Manipula
 |---|---|---|
 | Cách đặt vật/camera | Vật cố định; D455 trên tay máy, camera chụp nhiều góc | Giữ bố trí này; hiện cầm tay, tương lai gắn UR3 |
 | Pose thực nghiệm | Động học tay máy sau hand–eye | ORB/SIFT + depth **nền đục** + PnP/pose graph và mặt bàn; nguồn robot tay–mắt riêng |
-| Phân đoạn | Grounding DINO → SAM | Mặc định RGB-D đa góc → GrabCut GMM tự đặt seed; nhãn kiểm tra và GlassMaskNet tự huấn luyện là tùy chọn |
-| Hình học | MLP ba lớp dự đoán SDF và biến dạng tứ diện | ObjectSDF ba lớp, Marching Tetrahedra và trọng số học từ đầu cho từng cảnh |
+| Phân đoạn | Grounding DINO → SAM | Mặc định RGB-D đa góc → GrabCut GMM tự đặt seed; nhãn kiểm tra và Transparent3DMaskNet tự huấn luyện là tùy chọn |
+| Hình học | MLP ba lớp dự đoán SDF và biến dạng tứ diện | Transparent3DSDF ba lớp, Marching Tetrahedra và trọng số học từ đầu cho từng cảnh |
 | Loss | Envelope theo thời gian + Eikonal, Eq. 2–5 | MSE `mean((M_render-alpha*M_target)^2)`, alpha giảm tuyến tính, Eikonal tại mặt zero; mặc định lấy mẫu vùng chứa lưới và nhân trọng số diện tích, có `--full-frame` đối chiếu |
 | Renderer | Dựng silhouette khả vi | Mã PyTorch của dự án: raster union và gradient xấp xỉ khoảng cách biên |
 | Đánh giá bổ sung | Các thí nghiệm của tác giả | Góc giữ lại không vào tối ưu SDF; mặt chuẩn CAD theo mm; phân tích chất lượng pose/phủ góc |
@@ -75,8 +75,8 @@ cd /home/anhbang/XLA_ML
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
 3. Đặt vật ở tâm. Từ lúc này giữ **vật và nền cố định**, di chuyển camera chậm quanh vật. Theo dõi trục tọa độ và vùng quét vàng. Nhấn **Space một lần** để lưu góc đầu và bật tự quét. Máy tự chọn ảnh rõ, pose ổn định và hướng mới; **A** bật/tạm dừng tự quét, Space vẫn chụp từng góc. Không đổi bán kính/chiều cao sau khởi tạo; cần phiên mới nếu đổi thể tích.
 4. Thu khoảng **72 góc: ba vòng 20° / 40° / 60°, mỗi vòng 24 phương vị**, rồi bổ sung góc khó nếu cần. Di chuyển vị trí camera quanh vật, không chỉ xoay camera tại chỗ. Dừng nhẹ 0,3–0,5 giây mỗi góc. Quay lại vùng nhìn đầu để kiểm tra khép vòng; nếu mất dấu, quay về góc trước, không xoay vật để thay thế.
-5. Có thể bấm thẳng **Tái tạo**: mặc định chương trình tự chọn vật trong ROI, đặt viền theo RGB-D đa góc rồi tối ưu 3D, **không yêu cầu đánh nhãn hoặc huấn luyện GlassMaskNet trước**. Muốn xem viền trước, vào tab **Phân đoạn và gán nhãn**, bấm **Tự phân đoạn toàn bộ ảnh**. Các tác vụ chạy ở luồng nền. **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** là công cụ sửa tùy chọn; nhãn đã xác nhận được giữ nguyên.
-6. Bấm tái tạo. GPU chạy ObjectSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
+5. Có thể bấm thẳng **Tái tạo**: mặc định chương trình tự chọn vật trong ROI, đặt viền theo RGB-D đa góc rồi tối ưu 3D, **không yêu cầu đánh nhãn hoặc huấn luyện Transparent3DMaskNet trước**. Muốn xem viền trước, vào tab **Phân đoạn và gán nhãn**, bấm **Tự phân đoạn toàn bộ ảnh**. Các tác vụ chạy ở luồng nền. **Tô vật / Xóa nền → Lưu nhãn đã kiểm tra** là công cụ sửa tùy chọn; nhãn đã xác nhận được giữ nguyên.
+6. Bấm tái tạo. GPU chạy Transparent3DSDF và renderer; ORB, PnP, thao tác ảnh OpenCV chạy CPU. Tab 3D xem mesh; kết quả nằm tại `<phiên>/reconstruction/`.
 
 Mask tự động được lưu ở `predictions/`, ảnh phủ màu ở `predictions/overlays/`, thông tin nguồn ở `predictions.json`. Chúng không được tự đánh dấu đã kiểm tra hoặc đưa vào tập nhãn huấn luyện. Bấm thẳng **Tái tạo** cũng tự thực hiện bước phân đoạn và lưu mask trước khi tối ưu. Tái tạo dùng lại mask khi RGB, ROI, nền và phương pháp/trọng số vẫn khớp; thay đầu vào sẽ làm cache hết hiệu lực. Khi phân đoạn hoặc tái tạo, Studio dừng camera để thông báo mất tracking không che tiến trình.
 
@@ -89,7 +89,7 @@ Phân đoạn RGB-D mặc định không trừ trực tiếp ảnh phòng cũ kh
 1. Hiệu chỉnh pose cầm tay bằng nền đục trước khi phân đoạn. Mặc định pose graph loại toàn bộ thể tích tìm vật đã chiếu ra ảnh, không cần mask hoặc nhãn tay để khởi động. Lọc nhiễu depth cục bộ, giữ riêng pixel mất depth gốc và pixel bị loại do nhiễu. Tín hiệu gồm vùng mất depth thực sự và các điểm đo nhô khỏi mặt bàn trong ROI; điểm xuyên xuống mặt bàn không được coi là bề mặt vật.
 2. Chiếu lưới thô trong world frame vào các góc, giữ vùng được nhiều góc xác nhận để chọn vật. Thay đổi biểu hiện ảnh của kính giữa các góc không được ghép thành điểm đo 3D. Ngưỡng đồng thuận là heuristic, có nhánh chặt hơn khi tín hiệu đo dày để hạn chế ghép nhầm hai vật sát nhau.
 3. Dùng vùng 3D đã chọn tạo seed tự động cho GrabCut GMM trên từng ảnh RGB. Các seed foreground còn cần tín hiệu RGB-D độc lập để tránh ép nền giữa hai vật thành foreground. Sau một vòng kiểm tra đa góc, đặt lại biên theo RGB và xuất mask/đường viền.
-4. ObjectSDF học từ các mask này, K và pose. Mẫu depth bổ sung loss phải qua kiểm tra cục bộ, loại nền, xác nhận bởi ít nhất hai góc train khác và lọc outlier không gian. Thiếu depth hợp lệ thì giữ thiếu, không nội suy bề mặt kính để lấp lỗ.
+4. Transparent3DSDF học từ các mask này, K và pose. Mẫu depth bổ sung loss phải qua kiểm tra cục bộ, loại nền, xác nhận bởi ít nhất hai góc train khác và lọc outlier không gian. Thiếu depth hợp lệ thì giữ thiếu, không nội suy bề mặt kính để lấp lỗ.
 
 Các góc giữ lại của bước tối ưu 3D không tham gia dựng đề xuất dùng chung, kể cả vòng tinh chỉnh RGB của đề xuất. Chúng chỉ truy vấn đề xuất và phân đoạn ảnh riêng của mình. Thay đổi RGB/depth/pose của một ảnh làm hết hiệu lực cache liên quan. Mask tự động vẫn ghi `human_reviewed: false`; không tự đưa dự đoán vào tập nhãn thật để huấn luyện mạng.
 
@@ -174,7 +174,7 @@ Kiểm chứng TransCG scene9 với cùng mask tự động, cùng 600 bước, 
 
 Do sai số tăng, bản 96 **không được chọn thay bản đang dùng**. Thử nghiệm này đồng thời đổi lưới, ảnh loss và lịch learning rate; chưa tách được tác động từng tham số. Hàng mask chuẩn chỉ giúp chẩn đoán giới hạn hình học, **không phải kết quả tự phân đoạn**. Mesh chuẩn gồm cả gá, nên không coi đây là sai số riêng phần kính. Đầu vào nguồn của các lần chạy được hash và giữ nguyên; output đặt riêng trong `outputs/experiments/reconstruction_upgrade_20261203/`. Studio cũng yêu cầu kiểm tra hình học khi thiếu phủ quanh vật hoặc thiếu các độ cao, kể cả khi IoU cao.
 
-Thu khoảng 72 ảnh của một vật là học **hình học theo phiên**, khác với huấn luyện GlassMaskNet để phân đoạn vật mới. Huấn luyện mạng riêng cần nhiều vật/nền/ánh sáng và nhãn đúng; không tự biến mask chưa kiểm tra thành GT. Chia train/validation/test theo **vật thật**, không rải ảnh cùng vật sang hai tập. Không khẳng định tổng quát sang vật bất kỳ chỉ từ một chai.
+Thu khoảng 72 ảnh của một vật là học **hình học theo phiên**, khác với huấn luyện Transparent3DMaskNet để phân đoạn vật mới. Huấn luyện mạng riêng cần nhiều vật/nền/ánh sáng và nhãn đúng; không tự biến mask chưa kiểm tra thành GT. Chia train/validation/test theo **vật thật**, không rải ảnh cùng vật sang hai tập. Không khẳng định tổng quát sang vật bất kỳ chỉ từ một chai.
 
 ## RGB, RGB-D và độ chính xác hình học
 
@@ -237,14 +237,14 @@ Phép kiểm tra này không xác nhận đường kính hoặc toàn bộ bề 
 ## Mô hình riêng và dữ liệu huấn luyện
 
 - `segmentation.py`: Gaussian, Canny, Sobel, chênh nền khi cùng góc, hình thái học, contour và GrabCut GMM từng ảnh.
-- `networks.py`: **GlassMaskNet**, encoder–decoder nhỏ, 5 kênh RGB + Canny + chênh nền. Khởi tạo ngẫu nhiên; không dùng backbone tải sẵn.
-- `networks.py`, `tetrahedra.py`, `rendering.py`: **ObjectSDF**, lưới và renderer tự viết. Học lại hình học cho mỗi cảnh, không lấy template CAD có sẵn để khớp.
+- `networks.py`: **Transparent3DMaskNet**, encoder–decoder nhỏ, 5 kênh RGB + Canny + chênh nền. Khởi tạo ngẫu nhiên; không dùng backbone tải sẵn.
+- `networks.py`, `tetrahedra.py`, `rendering.py`: **Transparent3DSDF**, lưới và renderer tự viết. Học lại hình học cho mỗi cảnh, không lấy template CAD có sẵn để khớp.
 
 Huấn luyện thử bằng dữ liệu mô phỏng tự sinh:
 
 ```bash
 .venv/bin/python project.py train --device cuda --synthetic 512 --epochs 40 \
-  --out models/glassmask_procedural.pt
+  --out models/transparent3d_mask_procedural.pt
 ```
 
 Ảnh mô phỏng là phép sinh ảnh/thay đổi màu và biên trong chương trình, **không phải mô phỏng quang học khúc xạ đầy đủ**. Checkpoint này chỉ dùng thử, cần dữ liệu kính thật của nhóm trước khi kết luận chất lượng thực tế.
@@ -256,7 +256,7 @@ Tạo tập dữ liệu thật từ nhãn đã kiểm tra. Chia theo **phiên/v�
   --train-scenes data/scans/train_ly data/scans/train_chai \
   --validation-scenes data/scans/val_vat_moi --out data/mask_dataset
 .venv/bin/python project.py train --device cuda --dataset data/mask_dataset \
-  --epochs 60 --out models/glassmask_real.pt
+  --epochs 60 --out models/transparent3d_mask_real.pt
 ```
 
 Chọn checkpoint tự huấn luyện trong GUI hoặc `--mask-model` ở CLI. Không chọn checkpoint thì mặc định dùng lựa chọn vật RGB-D tự động, có ưu tiên nhãn đã xác nhận nếu phiên đã có. Checkpoint không nằm trên Git; thành viên có thể tự tạo và huấn luyện từ code.
@@ -283,9 +283,9 @@ Chỉ tải **dữ liệu/nhãn/hiệu chuẩn**; không tải model của nhà 
 .venv/bin/python project.py dataset --train-scenes data/datasets/transcg_scene6_train \
   --validation-scenes data/datasets/transcg_scene10_validation --out data/datasets/transcg_mask_pilot
 .venv/bin/python project.py train --dataset data/datasets/transcg_mask_pilot --device cuda \
-  --epochs 60 --out models/public_pilot/glassmask_transcg.pt
+  --epochs 60 --out models/public_pilot/transparent3d_mask_transcg.pt
 .venv/bin/python project.py evaluate-mask data/datasets/transcg_scene7_test \
-  --checkpoint models/public_pilot/glassmask_transcg.pt --device cuda --out outputs/experiments/transcg_mask_test.json
+  --checkpoint models/public_pilot/transparent3d_mask_transcg.pt --device cuda --out outputs/experiments/transcg_mask_test.json
 ```
 
 Downloader đọc từng vùng byte ZIP, dừng nếu máy chủ không hỗ trợ Range; giới hạn 384 MiB cho archive cảnh và 128 MiB cho archive thông tin mỗi lần. Các block độc lập được tải bằng bốn luồng, dùng chung ngân sách byte; giải nén và kiểm tra CRC tuần tự. Không tải nguyên gói cảnh khoảng 14 GB. `provenance.json` lưu URL, split, danh sách file và SHA256; chạy lại kiểm CRC dữ liệu đã có và không ghi đè file khác nguồn. Tập con ba cảnh trên có **60 ảnh tải về** và 9 vật vật lý không trùng giữa train/validation/test; importer loại một số pose không nhất quán nên số ảnh đủ điều kiện ghép 3D ít hơn. Dữ liệu, checkpoint và kết quả đều nằm ngoài Git.
@@ -300,7 +300,7 @@ Thử quy trình RGB-D hiện tại trên các vật khác, không huấn luyệ
   data/datasets/transcg_scene9_train --device cuda --iterations 1200 --out outputs/experiments/public_rgbd_test
 ```
 
-Script lưu mask/viền tự động, IoU so với nhãn nhà phát hành, mesh/đám mây điểm, hình so sánh cùng thang tọa độ và sai số bề mặt theo mm. RGB và **raw depth** là đầu vào; pose và workspace lấy từ bộ nhập đã hiệu chuẩn. GT depth và CAD không đưa vào tối ưu. Chạy `--gt-masks` với thư mục output khác chỉ để chẩn đoán riêng hình học từ mask chuẩn; không ghi kết quả này thành chất lượng quy trình tự động. Các cảnh thuộc official train vẫn được dùng làm lượt quét mới để tối ưu ObjectSDF từng cảnh, không dùng nhãn của chúng để huấn luyện GlassMaskNet trong phép thử này. Output đã có `evaluation.json` không được ghi đè; chọn thư mục mới cho lượt tái tạo khác.
+Script lưu mask/viền tự động, IoU so với nhãn nhà phát hành, mesh/đám mây điểm, hình so sánh cùng thang tọa độ và sai số bề mặt theo mm. RGB và **raw depth** là đầu vào; pose và workspace lấy từ bộ nhập đã hiệu chuẩn. GT depth và CAD không đưa vào tối ưu. Chạy `--gt-masks` với thư mục output khác chỉ để chẩn đoán riêng hình học từ mask chuẩn; không ghi kết quả này thành chất lượng quy trình tự động. Các cảnh thuộc official train vẫn được dùng làm lượt quét mới để tối ưu Transparent3DSDF từng cảnh, không dùng nhãn của chúng để huấn luyện Transparent3DMaskNet trong phép thử này. Output đã có `evaluation.json` không được ghi đè; chọn thư mục mới cho lượt tái tạo khác.
 
 TransCG gắn gá marker IR lên vật rồi quét cả cụm để tạo mesh chuẩn ([mục III-B, III-E của bài báo](https://arxiv.org/pdf/2202.08471)). Ảnh, mask và CAD trong lượt thử có cả phần gá; IoU và sai số bề mặt theo CAD này chưa phải số đo riêng phần kính. Việc nhập pose có sẵn không thêm nhận diện ArUco vào quy trình D455 của dự án. Không đồng nhất thử nghiệm có pose nhà phát hành với độ chính xác tracking cầm tay.
 
@@ -317,7 +317,7 @@ Các sai số tính trên hợp các mesh chuẩn của cảnh, bao gồm gá ma
 
 Nhãn nhà phát hành ghi `dataset_ground_truth`, không giả thành nhãn người dùng đã sửa. Bộ tạo dataset chặn official test/validation đưa vào train và chặn trùng object ID giữa các phần công khai. Scene 10 thuộc official train nhưng được giữ riêng cho validation của thí nghiệm nhỏ; scene 7 thuộc official test, không chọn checkpoint/ngưỡng bằng nó. Bộ con này không đại diện cho toàn bộ benchmark TransCG.
 
-Pose camera được suy từ các pose của **vật bất động** do nhà phát hành cung cấp, yêu cầu nhiều vật xác nhận cùng chuyển động; không đặt một quỹ đạo camera giả theo số thứ tự ảnh. Mesh `reference.ply` và `ground_truth_depth_m/` chỉ dùng chấm điểm, không phải đầu vào ObjectSDF. Dùng `--masks-dir <dataset>/labels` tường minh để kiểm tra **riêng hình học bằng GT mask**. Những góc GT bị cắt ở mép chỉ được chấp nhận khi có cờ calibrated partial-view; phần ngoài ảnh là chưa quan sát, không phải nền. Ảnh chụp thông thường vẫn bị báo thiếu góc khi vật chạm mép.
+Pose camera được suy từ các pose của **vật bất động** do nhà phát hành cung cấp, yêu cầu nhiều vật xác nhận cùng chuyển động; không đặt một quỹ đạo camera giả theo số thứ tự ảnh. Mesh `reference.ply` và `ground_truth_depth_m/` chỉ dùng chấm điểm, không phải đầu vào Transparent3DSDF. Dùng `--masks-dir <dataset>/labels` tường minh để kiểm tra **riêng hình học bằng GT mask**. Những góc GT bị cắt ở mép chỉ được chấp nhận khi có cờ calibrated partial-view; phần ngoài ảnh là chưa quan sát, không phải nền. Ảnh chụp thông thường vẫn bị báo thiếu góc khi vật chạm mép.
 
 ```bash
 .venv/bin/python project.py reconstruct data/datasets/transcg_scene6_train --device cuda \
@@ -330,11 +330,11 @@ Pose camera được suy từ các pose của **vật bất động** do nhà ph
 
 Benchmark tự sinh gồm chai, bát rỗng, vòng có lỗ, khối bất đối xứng và hai vật rời; dùng GT mask/pose để tách lỗi hình học khỏi lỗi phân đoạn. Một lượt thử có IoU bát khoảng 0,973 nhưng sai số bề mặt trung bình khoảng 5,03 mm và p95 khoảng 27,13 mm do hốc trong chưa được quan sát đủ. Đây là ca chưa đạt, không được che bằng số IoU. Ảnh/depth mô phỏng không tương đương kính thật. Mô hình phân đoạn thử từ tập con nhỏ cũng chưa được tự đăng ký làm model chung; cần dữ liệu đa dạng và kết quả test độc lập trước khi sử dụng tự động cho vật bất kỳ.
 
-Trong thử nghiệm nhỏ trên máy dự án, GlassMaskNet học ngẫu nhiên với 18 ảnh scene 6, chọn checkpoint bằng 19 ảnh scene 10 (60 epoch, ảnh 192). Đánh giá ở độ phân giải ảnh gốc cho IoU trung bình **0,790 trên 7 góc scene 7** và **0,131 trên 4 mẫu ClearGrasp**, không cập nhật trọng số/ngưỡng khi test. Kết quả ClearGrasp cho thấy lỗi nền thừa còn nặng khi đổi miền ảnh. Thử hình học riêng scene 6 với **GT mask/pose**, raw depth D435, 600 bước và lưới 32 cho sai số bề mặt đối xứng trung bình **7,53 mm**, p95 **26,22 mm**, không ICP hoặc scale theo CAD. Những kết quả này chưa đạt mục tiêu tái tạo gần vật thật cho vật bất kỳ. Các lệnh trên dùng cấu hình mặc định khi chạy; ghi `settings` trong báo cáo để so sánh đúng điều kiện.
+Trong thử nghiệm nhỏ trên máy dự án, Transparent3DMaskNet học ngẫu nhiên với 18 ảnh scene 6, chọn checkpoint bằng 19 ảnh scene 10 (60 epoch, ảnh 192). Đánh giá ở độ phân giải ảnh gốc cho IoU trung bình **0,790 trên 7 góc scene 7** và **0,131 trên 4 mẫu ClearGrasp**, không cập nhật trọng số/ngưỡng khi test. Kết quả ClearGrasp cho thấy lỗi nền thừa còn nặng khi đổi miền ảnh. Thử hình học riêng scene 6 với **GT mask/pose**, raw depth D435, 600 bước và lưới 32 cho sai số bề mặt đối xứng trung bình **7,53 mm**, p95 **26,22 mm**, không ICP hoặc scale theo CAD. Những kết quả này chưa đạt mục tiêu tái tạo gần vật thật cho vật bất kỳ. Các lệnh trên dùng cấu hình mặc định khi chạy; ghi `settings` trong báo cáo để so sánh đúng điều kiện.
 
 ## Giảm nền thừa bằng nhãn thật của chính phiên
 
-XLA cổ điển có thể nhận nhầm mạch gạch, bóng và mép đồ đạc thành vật trong suốt. Với cảnh khó, sửa và xác nhận ít nhất **6 ảnh ở nhiều góc**, rồi bấm **Học từ nhãn đã sửa** trong tab phân đoạn. Dự án khởi tạo GlassMaskNet ngẫu nhiên, học từ RGB/nhãn thật của phiên, có tăng cường xoay, đổi sáng, tỷ lệ và các mẫu nền âm tính. Nhãn tự sinh không được dùng làm đích huấn luyện.
+XLA cổ điển có thể nhận nhầm mạch gạch, bóng và mép đồ đạc thành vật trong suốt. Với cảnh khó, sửa và xác nhận ít nhất **6 ảnh ở nhiều góc**, rồi bấm **Học từ nhãn đã sửa** trong tab phân đoạn. Dự án khởi tạo Transparent3DMaskNet ngẫu nhiên, học từ RGB/nhãn thật của phiên, có tăng cường xoay, đổi sáng, tỷ lệ và các mẫu nền âm tính. Nhãn tự sinh không được dùng làm đích huấn luyện.
 
 Một phần ảnh được giữ riêng khỏi cập nhật trọng số để chọn checkpoint và ngưỡng mask. Model chỉ được đăng ký tự động khi validation đạt IoU ≥0,80, precision ≥0,90 và recall ≥0,85. Đây là validation các góc của **cùng cảnh/vật**, chưa đo khả năng tổng quát sang vật khác. Model chưa đạt hoặc tác vụ bị hủy không thay thế model đang dùng.
 
@@ -358,7 +358,7 @@ Model của phiên được lưu trong `segmentation_model/`, đăng ký qua `se
 
 # Dùng mạng phân đoạn do nhóm huấn luyện
 .venv/bin/python project.py reconstruct data/scans/scene_x \
-  --device cuda --allow-estimated-poses --mask-model models/glassmask_real.pt \
+  --device cuda --allow-estimated-poses --mask-model models/transparent3d_mask_real.pt \
   --grid 40 --image-size 160 --iterations 3000 --out outputs/experiments/scene_x_refined
 
 # Tự sinh cảnh hai vật, phân đoạn và tái tạo; có CAD chuẩn độc lập
@@ -381,11 +381,11 @@ Mặc định, mạng phân đoạn nhận crop theo ROI; tập dữ liệu th�
 
 Mặc định, nếu có ít nhất 10 hướng độc lập, mỗi góc thứ 5 được **giữ lại và không đưa vào loss hình học**. Báo cáo tách IoU train và IoU ở góc giữ lại. Đây là kiểm tra góc mới của **cùng cảnh**, không phải khả năng tổng quát sang vật mới. `--holdout-stride 0` tắt bước này khi cần tái tạo bằng toàn bộ góc. `--no-envelope` và `--no-eikonal` dùng thí nghiệm loại từng loss cho báo cáo môn học.
 
-Đầu ra gồm `mesh.ply`, `mesh.obj`, `points.ply`, các thành phần trong `objects/`, `scene_sdf.pt`, `loss.csv`, `iou.csv`, `optimization.png`, `reprojections/` và `report.json`. `capture_quality.json` trong phiên ghi khoảng trống góc, khoảng cách và độ phủ độ cao. Thành phần liên thông không nhất thiết tương ứng một vật nếu bề mặt các vật dính nhau.
+Đầu ra gồm `mesh.ply`, `mesh.obj`, `points.ply`, các thành phần trong `objects/`, `transparent3d_scene_sdf.pt`, `loss.csv`, `iou.csv`, `optimization.png`, `reprojections/` và `report.json`. `capture_quality.json` trong phiên ghi khoảng trống góc, khoảng cách và độ phủ độ cao. Thành phần liên thông không nhất thiết tương ứng một vật nếu bề mặt các vật dính nhau.
 
 Kiểm chứng trên RTX 3060 Laptop: cảnh tổng hợp hai vật, 12 ảnh **1280×720**, focal 640 px (FOV ngang 90°), **pose ground truth**, 10 góc tối ưu và 2 góc giữ lại, XLA cổ điển, G32/I128/2000 bước. Sai số pose cầm tay không nằm trong phép đo hình học này.
 
-| Đại lượng | XLA, toàn ảnh thu nhỏ | XLA, crop vùng lưới | GlassMaskNet, crop |
+| Đại lượng | XLA, toàn ảnh thu nhỏ | XLA, crop vùng lưới | Transparent3DMaskNet, crop |
 |---|---:|---:|---:|
 | Median IoU train ở ảnh gốc | 0,8817 | 0,9088 | 0,9087 |
 | Mean IoU hai góc giữ lại | 0,8653 | 0,8714 | 0,8503 |
@@ -394,7 +394,7 @@ Kiểm chứng trên RTX 3060 Laptop: cảnh tổng hợp hai vật, 12 ảnh **
 | Thành phần / mặt kín / tự giao | 2 / có / không | 2 / có / không | 3 / có / không |
 | Thời gian tối ưu và xuất kết quả | 37,4 s | 43,7 s | 41,7 s |
 
-Đây là một lần chạy seed 17, không phải trung bình nhiều cảnh. Crop giữ nhiều pixel hơn và giảm P95 ở cảnh này, nhưng khoảng cách trung bình của nhánh XLA chưa tốt hơn. Không kết luận crop cải thiện mọi thước đo; cần đối chiếu trên dữ liệu thật và mẫu chuẩn. Nhánh GlassMaskNet dùng dữ liệu huấn luyện tự sinh, còn một mảnh thừa khoảng 2,2 mm. Báo cáo giữ diện tích/kích thước từng thành phần để phát hiện mảnh thừa, không tự xóa chúng.
+Đây là một lần chạy seed 17, không phải trung bình nhiều cảnh. Crop giữ nhiều pixel hơn và giảm P95 ở cảnh này, nhưng khoảng cách trung bình của nhánh XLA chưa tốt hơn. Không kết luận crop cải thiện mọi thước đo; cần đối chiếu trên dữ liệu thật và mẫu chuẩn. Nhánh Transparent3DMaskNet dùng dữ liệu huấn luyện tự sinh, còn một mảnh thừa khoảng 2,2 mm. Báo cáo giữ diện tích/kích thước từng thành phần để phát hiện mảnh thừa, không tự xóa chúng.
 
 Số đo trên **dữ liệu tổng hợp của dự án**, không phải số liệu TORM và không đại diện sai số kính thật. D455 đã kiểm tra đọc ba khung RGB-D khác nhau ở 1280×720 trên máy hiện tại; chưa có lần quét đa góc thật được xác nhận cho bố trí mới. Silhouette không quan sát được đầy đủ độ dày thành kính, lòng sâu và chỗ lõm khuất. IoU cao hoặc mesh kín không chứng minh đúng kích thước mm.
 
@@ -465,6 +465,6 @@ scripts/repair_cuda_uvm.sh   Công cụ sửa UVM cho máy hiện tại
 tests/                     Kiểm chứng hình học, tracking, GUI
 ```
 
-Mã/model tải sẵn và thư mục archive của các phiên bản cũ đã xóa. Các output thử nghiệm cũ đã dọn; giữ lại các phiên ghi gốc trong `data/scans`, point cloud gốc còn lưu trong `data/raw_pointclouds`, model GlassMaskNet hiện hành do nhóm tự huấn luyện và kết quả kiểm chứng mới. Git chỉ chứa code, cấu hình, kiểm tra và hướng dẫn; không chứa dữ liệu, checkpoint, môi trường hoặc output.
+Mã/model tải sẵn và thư mục archive của các phiên bản cũ đã xóa. Các output thử nghiệm cũ đã dọn; giữ lại các phiên ghi gốc trong `data/scans`, point cloud gốc còn lưu trong `data/raw_pointclouds`, model Transparent3DMaskNet hiện hành do nhóm tự huấn luyện và kết quả kiểm chứng mới. Git chỉ chứa code, cấu hình, kiểm tra và hướng dẫn; không chứa dữ liệu, checkpoint, môi trường hoặc output.
 
 Nhóm làm trên nhánh riêng, mở pull request về `main`; xem [quy ước đóng góp](../.github/CONTRIBUTING.md).

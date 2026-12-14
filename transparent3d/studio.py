@@ -256,12 +256,12 @@ class Studio(QMainWindow):
         self.radius = QDoubleSpinBox(); self.radius.setRange(1, 20); self.radius.setValue(config['workspace']['radius_m']*100)
         self.height = QDoubleSpinBox(); self.height.setRange(2, 50); self.height.setValue(config['workspace']['height_m']*100)
         controls.addWidget(self.radius); controls.addWidget(self.height)
-        checkpoint_label = QLabel('Checkpoint GlassMaskNet do nhóm tự huấn luyện (tùy chọn)')
+        checkpoint_label = QLabel('Checkpoint Transparent3DMaskNet do nhóm tự huấn luyện (tùy chọn)')
         checkpoint_label.setWordWrap(True); controls.addWidget(checkpoint_label)
         self.checkpoint = QLineEdit(); controls.addWidget(self.checkpoint)
         self.button(controls, 'Chọn checkpoint của nhóm', self.choose_checkpoint)
         self.steps = QSpinBox(); self.steps.setRange(1, 20000); self.steps.setValue(config['reconstruction']['iterations'])
-        controls.addWidget(QLabel('Số bước tối ưu ObjectSDF')); controls.addWidget(self.steps)
+        controls.addWidget(QLabel('Số bước tối ưu Transparent3DSDF')); controls.addWidget(self.steps)
         self.run_button = self.button(controls, 'Tái tạo từ các view đã chụp', self.run_reconstruction)
         self.button(controls, 'Dừng xử lý', self.cancel)
         self.progress = QProgressBar(); controls.addWidget(self.progress)
@@ -635,7 +635,7 @@ class Studio(QMainWindow):
                     issues = metadata.get('needs_review_reasons',[])
                     method=('RGB-D đa góc' if metadata.get('method')=='own_RGBD_multiview_graphcut' else
                         ('mạng học của phiên' if metadata.get('data_origin','').startswith('scene_specific') else
-                        ('GlassMaskNet' if metadata.get('method')=='own_GlassMaskNet' else 'XLA')))
+                        ('Transparent3DMaskNet' if metadata.get('method') in ('own_Transparent3DMaskNet', 'own_GlassMaskNet') else 'XLA')))
                     status = f'Mask đã lưu · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
                 else: status = 'Mask cũ không khớp ảnh/ROI/phương pháp · phân đoạn lại.'
             self.label_name = name; self.label_edited = False; self.annotation.set_image(image,mask)
@@ -730,7 +730,7 @@ class Studio(QMainWindow):
 
     def choose_checkpoint(self):
         if self.processing(): return
-        path, _ = QFileDialog.getOpenFileName(self, 'Checkpoint GlassMaskNet tự huấn luyện', str(ROOT/'models'), 'PyTorch (*.pt)')
+        path, _ = QFileDialog.getOpenFileName(self, 'Checkpoint Transparent3DMaskNet tự huấn luyện', str(ROOT/'models'), 'PyTorch (*.pt)')
         if path: self.checkpoint.setText(path)
 
     def run_reconstruction(self):

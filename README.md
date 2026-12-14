@@ -2,7 +2,7 @@
 
 Đồ án tái tạo hình dạng 3D của vật trong suốt từ ảnh RGB đa góc, nội tại camera, pose và các mẫu depth được kiểm tra. Vật đặt cố định trên bàn; hiện dùng RealSense D455 cầm tay quanh vật, chuẩn bị thay nguồn pose bằng UR3 sau hiệu chuẩn tay–mắt.
 
-Mã xử lý ảnh, GlassMaskNet, ObjectSDF, Marching Tetrahedra và renderer được triển khai trong dự án. Mô hình học từ đầu; không dùng mạng/trọng số tải sẵn hoặc ArUco. Thư viện OpenCV, PyTorch, SciPy, Open3D và RealSense SDK cung cấp các phép toán nền tảng. Thuật toán tham khảo TORM được trích dẫn và đối chiếu trong [hướng dẫn đầy đủ](docs/GUIDE.md#quan-hệ-với-bài-báo).
+Mã xử lý ảnh, Transparent3DMaskNet, Transparent3DSDF, Marching Tetrahedra và renderer được triển khai trong dự án. Mô hình học từ đầu; không dùng mạng/trọng số tải sẵn hoặc ArUco. Thư viện OpenCV, PyTorch, SciPy, Open3D và RealSense SDK cung cấp các phép toán nền tảng. Thuật toán tham khảo TORM được trích dẫn và đối chiếu trong [hướng dẫn đầy đủ](docs/GUIDE.md#quan-hệ-với-bài-báo).
 
 ## Bắt đầu nhanh
 
@@ -21,8 +21,8 @@ Chọn `--device cpu` nếu cần chạy trên CPU. Các lệnh thực hiện t�
 
 1. Chuẩn bị bàn đục phẳng, nền tĩnh có họa tiết; chọn vùng đặt vật khi bàn còn trống để khởi tạo hệ tọa độ.
 2. Đặt vật cố định, di chuyển D455 quanh vật và thu ảnh ở nhiều độ cao. Space lưu góc đầu/bật tự chọn góc, A bật hoặc tạm dừng tự quét.
-3. Chạy phân đoạn RGB-D đa góc; tùy chọn sửa và xác nhận nhãn hoặc huấn luyện GlassMaskNet từ nhãn đã kiểm tra.
-4. Tối ưu ObjectSDF và xem mesh trong Studio. Kết quả gắn với phiên nằm ở `<phiên>/reconstruction/`.
+3. Chạy phân đoạn RGB-D đa góc; tùy chọn sửa và xác nhận nhãn hoặc huấn luyện Transparent3DMaskNet từ nhãn đã kiểm tra.
+4. Tối ưu Transparent3DSDF và xem mesh trong Studio. Kết quả gắn với phiên nằm ở `<phiên>/reconstruction/`.
 5. Kiểm tra góc giữ lại, độ phủ camera và so sánh với mẫu đo độc lập trước khi kết luận độ chính xác.
 
 Studio giữ nguyên ba tab: **thu ảnh đa góc → phân đoạn và gán nhãn → mô hình 3D**. Xem [quy trình D455](docs/GUIDE.md#quét-với-d455-hiện-có) và [hướng dẫn thu đủ góc](docs/GUIDE.md#thu-dữ-liệu-d455-để-cải-thiện-hình-dạng).

@@ -47,6 +47,8 @@ Ngày 14/12/2026, theo yêu cầu tiếp theo của chủ dự án, các thư m�
 
 ## Quy tắc lưu mới
 
+- Mô hình phân đoạn mang tên `Transparent3DMaskNet`, mô hình hình học mang tên `Transparent3DSDF`. Checkpoint mới dùng `transparent3d_mask*.pt` và `transparent3d_scene_sdf.pt`. File CSV/JSON đi cùng checkpoint giữ cùng tên gốc. Đổi tên không đổi kiến trúc, trọng số hay thuật toán.
+- Định dạng checkpoint vẫn là `transparent3d-mask-v2` và `transparent3d-sdf-v1`, nên checkpoint cũ vẫn nạp được khi chọn đúng đường dẫn. Manifest mô hình của phiên được cập nhật đường dẫn và giữ nguyên SHA-256. Báo cáo lịch sử có thể còn tên cũ; bảng đổi tên cục bộ nằm ở `outputs/maintenance/rename_project_models_20261214.json`.
 - Chạy lệnh từ thư mục gốc của dự án. Xem [hướng dẫn đầy đủ](GUIDE.md).
 - Chọn output riêng cho mỗi lần thí nghiệm: `outputs/experiments/<tên_lượt_chạy>`. Giữ báo cáo, cấu hình, nguồn pose và số liệu cùng lượt chạy.
 - Báo cáo tổng hợp và tài liệu xuất đặt trong `outputs/reports/`; không đưa lên Git.

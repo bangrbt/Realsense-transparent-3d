@@ -11,7 +11,7 @@ import torch
 
 from transparent3d.config import FitConfig, select_device
 from transparent3d.geometry import project
-from transparent3d.networks import ObjectSDF, eikonal_loss
+from transparent3d.networks import Transparent3DSDF, eikonal_loss
 from transparent3d.tetrahedra import Tetrahedra
 from transparent3d.rendering import project_vertices, hard_silhouette, soft_silhouette
 from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes, component_diagnostics, clean_surface
@@ -162,7 +162,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     grid = Tetrahedra(config.grid_resolution, device)
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == 'cuda' else []):
         torch.manual_seed(config.seed)
-        model = ObjectSDF(2/config.grid_resolution,config.frequency_bands,config.hidden_width).to(device)
+        model = Transparent3DSDF(2/config.grid_resolution,config.frequency_bands,config.hidden_width).to(device)
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
     center_t = torch.tensor(center, device=device)
     scale_t=torch.as_tensor(scale,device=device,dtype=torch.float32)
@@ -350,13 +350,13 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         if not o3d.io.write_triangle_mesh(str(directory/f'mesh.{extension}'), mesh):
             raise OSError('Không xuất được mesh.')
     o3d.io.write_point_cloud(str(directory/'points.ply'), mesh.sample_points_uniformly(20000))
-    torch.save({'format': ObjectSDF.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    torch.save({'format': Transparent3DSDF.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
                 'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),
                 'frequency_bands':model.frequency_bands,'hidden_width':model.hidden_width,'mesh_grid_resolution':grid_resolution,
                 'mesh_cleanup':mesh_cleanup,
                 'support_plane_clip_m':.001 if config.support_plane_weight else None,
                 'rgb_rim_ceiling_m':ceiling_m,
-                'settings': config.to_dict(), 'pretrained_weights_used': False}, directory/'scene_sdf.pt')
+                'settings': config.to_dict(), 'pretrained_weights_used': False}, directory/'transparent3d_scene_sdf.pt')
     for filename, rows in (('loss.csv', history), ('iou.csv', iou_history)):
         with (directory/filename).open('w', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
@@ -376,7 +376,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'observability':{'scope':'silhouette_exterior_and_validated_depth_patches' if depth_evidence is not None and len(depth_evidence.view_ids) else 'silhouette_exterior',
                                'hidden_cavities_and_wall_thickness_verified':False,'unseen_real_object_generalization_verified':False},
               'input_pose_sources':input_pose_sources,
-              'model': 'ObjectSDF_from_random_initialization', 'device': str(device),
+              'model': 'Transparent3DSDF_from_random_initialization', 'device': str(device),
               'pretrained_weights_used': False, 'renderer': 'own_torch_edge_distance_surrogate',
               'reference': 'TORM Eq. 2–5, DOI 10.1109/LRA.2025.3632680',
               'differences_from_paper': ['Project classical/own-trained segmentation replaces Grounding DINO and SAM',
@@ -457,10 +457,10 @@ def _plot_history(directory, history, iou_history):
 def mesh_from_checkpoint(checkpoint, resolution=None, device_name='cpu'):
     device = select_device(device_name)
     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-    if state.get('format') != ObjectSDF.format_name or state.get('pretrained_weights_used') is not False:
-        raise ValueError('Checkpoint không phải ObjectSDF của dự án.')
+    if state.get('format') != Transparent3DSDF.format_name or state.get('pretrained_weights_used') is not False:
+        raise ValueError('Checkpoint không phải Transparent3DSDF của dự án.')
     grid = Tetrahedra(resolution or state.get('mesh_grid_resolution',state['settings']['grid_resolution']), device)
-    model = ObjectSDF(state['cell_size'],state.get('frequency_bands',2),state.get('hidden_width',96)).to(device); model.load_state_dict(state['state_dict'])
+    model = Transparent3DSDF(state['cell_size'],state.get('frequency_bands',2),state.get('hidden_width',96)).to(device); model.load_state_dict(state['state_dict'])
     with torch.no_grad():
         sdf, delta = model(grid.points)
         if state.get('support_plane_clip_m') is not None:

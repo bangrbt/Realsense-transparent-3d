@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 from transparent3d.config import load_config
-from transparent3d.networks import GlassMaskNet
+from transparent3d.networks import Transparent3DMaskNet
 from transparent3d.scene import write_json,read_json
 from transparent3d.scene_training import reviewed_examples,augmented_example,train_scene_mask,infer_topology_prior
 from transparent3d.segmentation import resolve_mask_checkpoint,clean_scene_mask
@@ -50,8 +50,8 @@ class SceneTrainingTests(unittest.TestCase):
         self.assertEqual(x.shape,(5,64,64))
 
     def test_rejected_candidate_cannot_replace_active_model_and_split_is_explicit(self):
-        folder=self.root/'segmentation_model';folder.mkdir();active=folder/'glassmask_scene.pt';active.write_bytes(b'keep-active-model')
-        manifest={'format':'transparent3d-scene-mask-v1','checkpoint':'segmentation_model/glassmask_scene.pt','sha256':hashlib.sha256(active.read_bytes()).hexdigest()}
+        folder=self.root/'segmentation_model';folder.mkdir();active=folder/'transparent3d_mask_scene.pt';active.write_bytes(b'keep-active-model')
+        manifest={'format':'transparent3d-scene-mask-v1','checkpoint':'segmentation_model/transparent3d_mask_scene.pt','sha256':hashlib.sha256(active.read_bytes()).hexdigest()}
         write_json(self.root/'segmentation_model.json',manifest)
         original=(self.root/'segmentation_model.json').read_bytes()
         def bad_validation(model,examples,*args):
@@ -60,7 +60,7 @@ class SceneTrainingTests(unittest.TestCase):
             report=train_scene_mask(self.root,'cpu',steps=50,image_size=64,batch_size=2)
         self.assertFalse(report['registered']);self.assertFalse(set(report['training_views'])&set(report['validation_views']))
         self.assertEqual(active.read_bytes(),b'keep-active-model');self.assertEqual((self.root/'segmentation_model.json').read_bytes(),original)
-        self.assertTrue((folder/'glassmask_candidate.pt').is_file());self.assertTrue(report['trained_from_random_init'])
+        self.assertTrue((folder/'transparent3d_mask_candidate.pt').is_file());self.assertTrue(report['trained_from_random_init'])
 
     def test_topology_cleanup_is_only_enabled_by_reviewed_scene_shapes(self):
         mask=np.zeros((100,100),np.uint8);mask[15:85,25:75]=255;mask[40:45,45:50]=0;mask[5:7,5:7]=255
@@ -73,7 +73,7 @@ class SceneTrainingTests(unittest.TestCase):
         self.assertEqual(infer_topology_prior(examples),'preserve_all')
 
     def test_registered_model_hash_is_required_and_can_be_disabled(self):
-        path=self.root/'own.pt';torch.save({'format':GlassMaskNet.format_name,'state_dict':GlassMaskNet().state_dict()},path)
+        path=self.root/'own.pt';torch.save({'format':Transparent3DMaskNet.format_name,'state_dict':Transparent3DMaskNet().state_dict()},path)
         write_json(self.root/'segmentation_model.json',{'format':'transparent3d-scene-mask-v1','checkpoint':'own.pt','sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
         self.assertEqual(resolve_mask_checkpoint(self.root,None,{}),str(path))
         self.assertIsNone(resolve_mask_checkpoint(self.root,None,{'use_scene_model':False}))

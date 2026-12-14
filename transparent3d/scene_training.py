@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 from transparent3d.config import select_device
-from transparent3d.networks import GlassMaskNet
+from transparent3d.networks import Transparent3DMaskNet
 from transparent3d.scene import read_json,write_json
 from transparent3d.segmentation import feature_tensor,roi_bounds,clean_scene_mask
 from transparent3d.training import segmentation_loss
@@ -108,7 +108,7 @@ def train_scene_mask(directory,device_name='cuda',steps=800,image_size=192,batch
     validation=examples[::4];names={e['name'] for e in validation};training=[e for e in examples if e['name'] not in names]
     device=select_device(device_name);rng=np.random.default_rng(seed)
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type=='cuda' else []):
-        torch.manual_seed(seed);model=GlassMaskNet().to(device)
+        torch.manual_seed(seed);model=Transparent3DMaskNet().to(device)
     optimizer=torch.optim.Adam(model.parameters(),lr=.001)
     model.topology_prior=infer_topology_prior(training)
     schedule=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,steps,eta_min=.00005)
@@ -134,8 +134,8 @@ def train_scene_mask(directory,device_name='cuda',steps=800,image_size=192,batch
     model.load_state_dict(best_state)
     threshold,best_rows,sweep=calibrate_model(model,validation,image_size,device)
     raw_best=best;best=float(np.mean([r['iou'] for r in best_rows]))
-    checkpoint=folder/'glassmask_scene.pt';pending=folder/'glassmask_scene.pending.pt'
-    report={'model':'own_GlassMaskNet','pretrained_weights_used':False,'trained_from_random_init':True,
+    checkpoint=folder/'transparent3d_mask_scene.pt';pending=folder/'transparent3d_mask_scene.pending.pt'
+    report={'model':'own_Transparent3DMaskNet','pretrained_weights_used':False,'trained_from_random_init':True,
             'scope':'scene_specific_adaptation_not_unseen_object_generalization','device':str(device),
             'training_views':[e['name'] for e in training],'validation_views':[e['name'] for e in validation],
             'validation_iou':best,'validation_precision':float(np.mean([r['precision'] for r in best_rows])),
@@ -147,7 +147,7 @@ def train_scene_mask(directory,device_name='cuda',steps=800,image_size=192,batch
             'sources':[{k:e[k] for k in ('name','image_sha256','label_sha256')} for e in examples]}
     accepted=best>=.80 and report['validation_precision']>=.90 and report['validation_recall']>=.85
     report['registered']=accepted
-    torch.save({'format':GlassMaskNet.format_name,'state_dict':best_state,'image_size':image_size,
+    torch.save({'format':Transparent3DMaskNet.format_name,'state_dict':best_state,'image_size':image_size,
                 'probability_threshold':threshold,
                 'topology_prior':model.topology_prior,
                 'pretrained_weights_used':False,'trained_from_random_init':True,'data_origin':report['scope'],
@@ -157,8 +157,8 @@ def train_scene_mask(directory,device_name='cuda',steps=800,image_size=192,batch
     if accepted:
         pending.replace(checkpoint)
         write_json(directory/'segmentation_model.json',{'format':'transparent3d-scene-mask-v1',
-                   'checkpoint':'segmentation_model/glassmask_scene.pt','sha256':hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                   'checkpoint':'segmentation_model/transparent3d_mask_scene.pt','sha256':hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                    'scope':report['scope'],'validation_iou':best})
-    else: pending.replace(folder/'glassmask_candidate.pt')
+    else: pending.replace(folder/'transparent3d_mask_candidate.pt')
     write_json(folder/'training_report.json',report)
     return report
