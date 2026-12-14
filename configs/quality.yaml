@@ -1,5 +1,5 @@
 # Experimental higher-resolution preset; not validated as more accurate.
-# Scene9, 600 steps: mean surface 8.29 mm vs default 7.54 mm. See README.
+# Scene9, 600 steps: mean surface 8.29 mm vs default 7.54 mm. See docs/GUIDE.md.
 base_config: default.yaml
 reconstruction:
   grid_resolution: 48

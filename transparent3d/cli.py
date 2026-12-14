@@ -61,10 +61,10 @@ def parser():
     reconstruct.add_argument('--allow-estimated-poses', action='store_true', help='Thí nghiệm với pose ước lượng, không coi là hiệu chuẩn chuẩn')
     reconstruct.add_argument('--refine-background-poses', action='store_true', help='Hiệu chỉnh pose cầm tay từ RGB-D nền đục; lưu riêng pose gốc')
     demo = sub.add_parser('demo', help='Tự tạo ảnh, mask chuẩn và hai vật để kiểm tra toàn quy trình')
-    demo.add_argument('--out', type=Path, default=ROOT/'outputs/demo')
+    demo.add_argument('--out', type=Path, default=ROOT/'outputs/experiments/demo')
     demo.add_argument('--gt-masks', action='store_true', help='Chỉ kiểm tra hình học với mask chuẩn; không đánh giá phân đoạn')
     benchmark=sub.add_parser('benchmark',help='Kiểm chứng nhiều hình dạng bằng mesh chuẩn tự sinh và depth xuyên thấu giả lập')
-    benchmark.add_argument('--out',type=Path,default=ROOT/'outputs/benchmark')
+    benchmark.add_argument('--out',type=Path,default=ROOT/'outputs/experiments/benchmark')
     benchmark.add_argument('--iterations',type=int,default=600);benchmark.add_argument('--grid',type=int,default=32)
     benchmark.add_argument('--image-size',type=int,default=160);benchmark.add_argument('--views',type=int,default=20)
     benchmark.add_argument('--shapes',nargs='+',choices=['bottle','bowl','ring','asymmetric','multiple'])
@@ -166,7 +166,7 @@ def main(argv=None):
                 from transparent3d.camera import devices
                 report['cameras'] = devices()
                 report['camera_ready'] = bool(report['cameras'])
-            write_json(ROOT/'outputs/doctor.json', report); print(json.dumps(report, indent=2))
+            write_json(ROOT/'outputs/diagnostics/doctor.json', report); print(json.dumps(report, indent=2))
             return 0 if not args.camera or report['camera_ready'] else 1
         if args.command == 'hand-eye':
             from transparent3d.calibration import calibrate_hand_eye

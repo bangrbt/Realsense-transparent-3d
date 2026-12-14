@@ -8,3 +8,4 @@
 - Bảo toàn RGB, depth gốc, frames.json và nhãn đã được người dùng xác nhận. Lưu pose hiệu chỉnh và kết quả thí nghiệm riêng, có nguồn gốc và số liệu trước/sau.
 - Không đồng nhất IoU silhouette với độ chính xác 3D hoặc sai số mm. Chỉ kết luận cải thiện theo những phép đo đã thực hiện; dữ liệu thật cần mẫu chuẩn độc lập để xác nhận kích thước.
 - Chỉ đưa code, cấu hình, kiểm tra và hướng dẫn lên Git. Không commit dữ liệu quét, ảnh phòng, checkpoint, môi trường hoặc output. Làm việc trên nhánh cá nhân; không đẩy trực tiếp main.
+- Giữ README ngắn để bắt đầu nhanh; hướng dẫn chi tiết ở `docs/`. Kết quả thí nghiệm ở `outputs/experiments/`, kiểm tra máy ở `outputs/diagnostics/`, báo cáo ở `outputs/reports/`, cache ở `outputs/.cache/`. Không đổi tên hoặc xóa phiên quét gốc để dọn giao diện thư mục; giữ nguồn gốc khi di chuyển kết quả cũ.

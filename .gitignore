@@ -9,8 +9,15 @@
 !/configs/
 !/tests/
 !/scripts/
+!/docs/
 !/.github/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.desktop
+*.tmp
+*.bak
 .env*
 *.log

@@ -11,6 +11,6 @@ if __name__ == '__main__':
         os.execv(str(python), [str(python), str(__file__), *sys.argv[1:]])
     os.environ.setdefault('OMP_NUM_THREADS', '4')
     os.environ.setdefault('OPENBLAS_NUM_THREADS', '2')
-    os.environ.setdefault('MPLCONFIGDIR', str(ROOT/'outputs/.matplotlib'))
+    os.environ.setdefault('MPLCONFIGDIR', str(ROOT/'outputs/.cache/matplotlib'))
     from transparent3d.cli import main
     raise SystemExit(main())
