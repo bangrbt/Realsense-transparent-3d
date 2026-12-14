@@ -36,7 +36,7 @@ Studio giữ nguyên ba tab: **thu ảnh đa góc → phân đoạn và gán nh�
 | Phân đoạn tự động, không cần nhãn tay | [Phân đoạn RGB-D](docs/GUIDE.md#tự-chọn-vật-và-đặt-viền-bằng-rgb-d) |
 | Mạng tự viết và huấn luyện từ đầu | [Mô hình riêng](docs/GUIDE.md#mô-hình-riêng-và-dữ-liệu-huấn-luyện) |
 | Tái tạo, xuất mesh và đánh giá | [Tái tạo và kiểm chứng](docs/GUIDE.md#tái-tạo-và-kiểm-chứng) |
-| Dữ liệu công khai và kết quả thí nghiệm | [Dữ liệu và kiểm chứng](docs/GUIDE.md#dữ-liệu-kính-công-khai-và-kiểm-chứng-vật-mới) |
+| Thí nghiệm dữ liệu công khai trước đây | [Lịch sử kiểm chứng](docs/GUIDE.md#dữ-liệu-kính-công-khai-và-kiểm-chứng-vật-mới) |
 | Pose UR3, hiệu chuẩn tay–mắt | [Chuẩn bị UR3](docs/GUIDE.md#chuẩn-bị-gắn-ur3) |
 | Quy ước phát triển và làm việc nhóm | [AGENTS](AGENTS.md), [đóng góp](.github/CONTRIBUTING.md) |
 
@@ -66,5 +66,7 @@ Bộ kiểm thử gồm tracking, hình học camera, phân đoạn, gradient re
 ## Phạm vi hiện tại
 
 Đã có pipeline phần mềm từ thu ảnh đến mô hình 3D và các lượt kiểm chứng tổng hợp/công khai. Pose D455 cầm tay vẫn là ước lượng; tích hợp UR3 chưa được xác nhận trên robot thật. Silhouette không quan sát đầy đủ lòng sâu, hốc khuất hoặc độ dày thành kính. IoU cao và mesh kín không chứng minh sai số mm; cần mẫu chuẩn độc lập. Điều kiện, số liệu và giới hạn từng phép thử được giữ trong hướng dẫn chi tiết và output cục bộ.
+
+Dữ liệu TransCG/ClearGrasp đã tải và đầu ra thử nghiệm liên quan đã được xóa theo yêu cầu ngày 14/12/2026. Hiện giữ dữ liệu D455 tự thu, dữ liệu tự sinh và mô hình của các phiên riêng. Phần tài liệu về dữ liệu công khai là lịch sử/phương pháp; các lệnh tải không tự chạy và chỉ thực hiện lại khi được yêu cầu rõ ràng.
 
 Git chỉ chứa mã nguồn, cấu hình, kiểm thử và hướng dẫn. Không đưa dữ liệu, báo cáo, checkpoint, môi trường hoặc output lên Git; không đẩy trực tiếp lên `main`.

@@ -16,8 +16,6 @@ XLA_ML/
 ├── docs/                      Hướng dẫn sử dụng và tổ chức dự án
 ├── data/                      Dữ liệu cục bộ, không đưa lên Git
 │   ├── scans/                 Phiên quét gốc và kết quả gắn với phiên
-│   ├── public/                Dữ liệu công khai và thông tin nguồn
-│   ├── datasets/              Dữ liệu đã nhập để huấn luyện/đánh giá
 │   └── raw_pointclouds/       Point cloud ghi gốc của các phiên cũ
 ├── models/                    Checkpoint tự huấn luyện, không đưa lên Git
 ├── outputs/                   Sản phẩm sinh ra, không đưa lên Git
@@ -43,7 +41,9 @@ Các thư mục thí nghiệm trước đây nằm trực tiếp dưới `output
 
 Các JSON lịch sử giữ nguyên nội dung để bảo toàn thông tin thực nghiệm, bao gồm đường dẫn ghi tại thời điểm chạy. Khi tra một đường dẫn cũ, áp dụng bảng chuyển vị trí trong `outputs/maintenance/cleanup_20261214.json`. Nhật ký này chỉ có trên máy thực nghiệm. Không dùng một báo cáo cũ như bằng chứng rằng cấu hình hiện hành đã được chạy lại.
 
-Kết quả đang dùng trong `<phiên>/reconstruction/`, RGB, raw depth, `frames.json`, nhãn và checkpoint tự huấn luyện giữ nguyên vị trí. Studio vẫn mở phiên bằng đường dẫn `data/scans/<phiên>` hoặc `data/datasets/<tập>`.
+Kết quả đang dùng trong `<phiên>/reconstruction/`, RGB, raw depth, `frames.json`, nhãn và checkpoint của các phiên riêng giữ nguyên vị trí. Studio mở phiên bằng đường dẫn `data/scans/<phiên>`.
+
+Ngày 14/12/2026, theo yêu cầu tiếp theo của chủ dự án, các thư mục TransCG/ClearGrasp trong `data/public/`, `data/datasets/`, checkpoint `models/public_pilot/` và đầu ra thử nghiệm liên quan đã được xóa. Các thư mục cha rỗng cũng được dọn. Nhật ký cục bộ `outputs/maintenance/remove_public_artifacts_20261214.json` ghi phạm vi xóa và kiểm tra toàn vẹn các tệp được giữ. Nhật ký này bổ sung cho lần sắp xếp trước; các đường dẫn thí nghiệm công khai trong bảng chuyển vị trí cũ không còn tồn tại. Ghi chép số liệu trong tài liệu/báo cáo cũ là lịch sử. Không tự tải lại dữ liệu đã xóa.
 
 ## Quy tắc lưu mới
 
