@@ -21,7 +21,8 @@ class StudioTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = TemporaryDirectory(); self.root = Path(self.temp.name)
-        self.window = Studio(load_config()); self.window.path.setText(str(self.root))
+        config=load_config();config['segmentation']['automatic_checkpoint']=None
+        self.window = Studio(config); self.window.path.setText(str(self.root))
 
     def tearDown(self):
         self.window.close(); self.window.deleteLater(); self.app.processEvents(); gc.collect(); self.temp.cleanup()
@@ -35,6 +36,68 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.window.checkpoint.text(), '')
         self.assertIsNone(self.window.camera)
         self.assertFalse(self.window.timer.isActive())
+        self.assertFalse(self.window.manual_debug.isChecked())
+        self.assertTrue(self.window.save_button.isHidden())
+        self.window.manual_debug.setChecked(True)
+        self.assertFalse(self.window.save_button.isHidden())
+        self.window.manual_debug.setChecked(False)
+        self.assertEqual(self.window.annotation.mode,'view')
+
+    def test_segmentation_qc_inherits_explicit_handheld_pose_selection(self):
+        # Annotation may run load_scene for QC when a previous mesh exists.
+        # Its pose policy must match reconstruction's selected source.
+        self.window.pose_mode.setCurrentIndex(0)
+        self.assertTrue(self.window.annotation_config()['allow_estimated_poses'])
+        self.window.pose_mode.setCurrentIndex(1)
+        self.assertFalse(self.window.annotation_config()['allow_estimated_poses'])
+
+    def test_completed_segmentation_preserves_qc_warning_and_finishes_progress(self):
+        self.window.label_name=None
+        report=dict(predicted=50,reviewed_preserved=0,needs_review=0,failed={},cancelled=False,
+                    warnings=['Mesh cũ chưa khớp mask.'])
+        self.window.segmentation_completed(report)
+        self.assertEqual(self.window.progress.value(),100)
+        self.assertIn('50 mask tự động',self.window.info.text())
+        self.assertIn('Mesh cũ chưa khớp mask.',self.window.info.text())
+
+    def test_segmentation_completion_does_not_present_previous_mesh_as_new_reconstruction(self):
+        (self.root/'reconstruction').mkdir();(self.root/'reconstruction/mesh.ply').write_text('previous result')
+        self.window.label_name=None
+        self.window.segmentation_completed(dict(predicted=104,reviewed_preserved=0,needs_review=0,failed={},cancelled=False))
+        self.assertIn('100% là tiến trình',self.window.info.text())
+        self.assertIn('chưa được dựng lại',self.window.info.text())
+
+    def test_explicit_session_default_selects_validated_own_scene_model_without_layout_changes(self):
+        import hashlib
+        from unittest.mock import patch
+        from transparent3d.segmentation import resolve_mask_checkpoint
+        self.prepare_annotation_session();model=self.root/'transparent3d_scene.pt';model.write_bytes(b'own checkpoint fixture')
+        write_json(self.root/'segmentation_model.json',dict(format='transparent3d-scene-mask-v1',checkpoint=model.name,
+            sha256=hashlib.sha256(model.read_bytes()).hexdigest(),default_for_session=True))
+        with patch('transparent3d.studio.QFileDialog.getExistingDirectory',return_value=str(self.root)):
+            self.window.open_session()
+        self.assertTrue(self.window.scene_model.isChecked())
+        self.assertEqual(resolve_mask_checkpoint(self.root,None,self.window.annotation_config()['segmentation']),str(model))
+        self.assertEqual(self.window.tabs.count(),3)
+        self.assertIn('mạng riêng',self.window.info.text())
+
+    def test_connection_reports_the_selected_usb_mode(self):
+        from unittest.mock import patch
+        with patch('transparent3d.studio.RealSenseCamera') as camera:
+            camera.return_value.start.return_value = dict(usb='2.1', width=640, height=480, fps=15)
+            self.window.connect_camera()
+        self.assertTrue(self.window.timer.isActive())
+        self.assertIn('USB 2.1 · 640×480 · 15 fps', self.window.info.text())
+        self.assertEqual(self.window.tabs.count(), 3)
+
+    def test_unsupported_camera_mode_leaves_capture_disconnected(self):
+        from unittest.mock import patch
+        with patch('transparent3d.studio.RealSenseCamera') as camera:
+            camera.return_value.start.side_effect = RuntimeError('USB không hỗ trợ cặp RGB-D')
+            self.window.connect_camera()
+        self.assertIsNone(self.window.camera)
+        self.assertFalse(self.window.timer.isActive())
+        self.assertIn('không hỗ trợ', self.window.info.text())
 
     def test_open_calibrated_public_scene_displays_workspace_above_live_defaults(self):
         from unittest.mock import patch
@@ -44,6 +107,19 @@ class StudioTests(unittest.TestCase):
             self.window.open_session()
         self.assertAlmostEqual(self.window.radius.value(),32.)
         self.assertAlmostEqual(self.window.height.value(),60.)
+        self.assertEqual(self.window.tabs.count(),3)
+
+    def test_reopening_refined_handheld_poses_keeps_the_handheld_policy(self):
+        from unittest.mock import patch
+        self.prepare_annotation_session()
+        records=read_json(self.root/'frames.json')
+        for row in records:row['pose_source']='rgbd_background_pose_graph_estimated'
+        write_json(self.root/'frames.json',records)
+        with patch('transparent3d.studio.QFileDialog.getExistingDirectory',return_value=str(self.root)):
+            self.window.open_session()
+        self.assertEqual(self.window.pose_mode.currentIndex(),0)
+        self.assertTrue(self.window.annotation_config()['allow_estimated_poses'])
+        self.assertTrue(self.window.robot_calibration.isHidden())
         self.assertEqual(self.window.tabs.count(),3)
 
     def test_new_session_does_not_delete_prior_data_or_keep_old_pose_records(self):
@@ -182,7 +258,7 @@ class StudioTests(unittest.TestCase):
         from unittest.mock import patch
         from transparent3d.studio import ReconstructionThread
         self.prepare_annotation_session()
-        worker=ReconstructionThread(self.root,load_config(),'cpu',self.root/'result',None)
+        worker=ReconstructionThread(self.root,self.window.config,'cpu',self.root/'result',None)
         completed=[];errors=[];progress=[]
         worker.completed.connect(completed.append);worker.failed.connect(errors.append)
         worker.status.connect(lambda value,text:progress.append(value))
@@ -200,7 +276,7 @@ class StudioTests(unittest.TestCase):
         from unittest.mock import patch
         from transparent3d.studio import SegmentationThread
         self.prepare_annotation_session();order=[];pose_file=self.root/'corrected.json'
-        worker=SegmentationThread(self.root,load_config(),'cpu',None)
+        worker=SegmentationThread(self.root,self.window.config,'cpu',None)
         errors=[];done=[];worker.failed.connect(errors.append);worker.completed.connect(done.append)
         def prepare(*args,**kwargs):
             order.append('pose');return pose_file,{'accepted':True}
@@ -225,9 +301,12 @@ class StudioTests(unittest.TestCase):
         annotation_fixture(self.root)
         folder=self.root/'reconstruction';folder.mkdir()
         o3d.io.write_triangle_mesh(str(folder/'mesh.ply'),o3d.geometry.TriangleMesh.create_box(.04,.04,.1))
+        write_json(folder/'report.json',dict(iterations=300,quality=dict(status='needs_review',reasons=['Thiếu góc phía sau vật.'])))
         with patch('transparent3d.studio.QFileDialog.getExistingDirectory',return_value=str(self.root)):
             self.window.open_session()
             self.assertIsNotNone(self.window.mesh_view.vertices)
+            self.assertIn('Thiếu góc phía sau vật.',self.window.info.text())
+            self.assertIn('300 bước',self.window.info.text())
             (folder/'mesh.ply').unlink()
             self.window.open_session()
             self.assertIsNone(self.window.mesh_view.vertices)

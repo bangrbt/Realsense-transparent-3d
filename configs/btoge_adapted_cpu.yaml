@@ -1,0 +1,6 @@
+# Scene-adapted diagnostic on CPU; full camera data, no publisher masks in SDF.
+# The field fits a 24->32 grid, then is sampled more finely for export only.
+# This improves discretization; it cannot create unobserved glass thickness.
+base_config: btoge_cpu_preview.yaml
+reconstruction:
+  narrow_band_export_resolution: 64

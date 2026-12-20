@@ -55,9 +55,15 @@ def depth_cue(image,raw,pose,K,D,radius,height,roi,options=None):
 
 
 def refine_rgb(image,proposal,roi,options=None,foreground_seed=None):
-    """Per-image GMM graph cut, seeded entirely from the multiview proposal."""
+    """Geometric proposal by default; opt-in per-image GMM graph cut."""
     options=options or {};proposal=np.uint8((proposal>0)&(roi>0))*255
+    mode=options.get('rgb_refinement','geometric')
+    if mode not in ('geometric','grabcut'):raise ValueError('rgb_refinement cần geometric hoặc grabcut.')
     if np.count_nonzero(proposal)<25:return np.zeros_like(proposal),{'accepted':False,'reason':'No RGB-D proposal'}
+    if mode=='geometric':
+        # Preserve holes/components from multiview consensus. No per-image
+        # color-model fit or unobserved surface is invented here.
+        return proposal,{'accepted':True,'method':'multiview_geometric_proposal','grabcut_used':False,'proposal_iou':1.}
     y,x=np.nonzero(proposal);margin=int(options.get('boundary_search_px',12))
     x0,y0=max(0,int(x.min())-margin-4),max(0,int(y.min())-margin-4)
     x1,y1=min(image.shape[1],int(x.max())+margin+5),min(image.shape[0],int(y.max())+margin+5)
@@ -92,7 +98,8 @@ class RGBDSelector:
         if self.D.shape!=(5,):raise ValueError('RGB-D selector hiện cần 5 hệ số méo OpenCV.')
         self.options=options;self.radius=float(volume['radius_m']);self.height=float(volume['height_m']);self.key=key
         self.device=torch.device(device);self.scale=float(intrinsics.get('depth_scale',.001));self.progress=progress;self.cancelled=cancelled
-        views=[SimpleNamespace(pose=validate_pose(r['T_cam_from_world']),sequence_index=r.get('sequence_index',i)) for i,r in enumerate(records)]
+        views=[SimpleNamespace(pose=validate_pose(r['T_cam_from_world']),sequence_index=r.get('sequence_index',i),
+                               geometry_holdout=r.get('geometry_holdout')) for i,r in enumerate(records)]
         self.training,self.heldout=geometry_view_split(views,holdout_stride)
         if len(self.training)<3:raise ValueError('RGB-D tự động cần ít nhất ba hướng camera độc lập.')
         resolution=int(options.get('selection_resolution',80))
@@ -137,7 +144,8 @@ class RGBDSelector:
             if np.count_nonzero(mask)<options.get('min_area',100):issues.append('Thiếu bằng chứng RGB-D cho vật')
             if search_boundary:issues.append('Đề xuất vật chạm biên vùng quét; kiểm tra toàn bộ vật nằm trong ROI')
             self.masks[record['stem']]=mask
-            self.metadata[record['stem']]={'method':'own_RGBD_multiview_graphcut','automatic_object_selection':True,
+            method='own_RGBD_multiview_geometric' if options.get('rgb_refinement','geometric')=='geometric' else 'own_RGBD_multiview_graphcut'
+            self.metadata[record['stem']]={'method':method,'automatic_object_selection':True,
                 'manual_labels_used':False,'pretrained_weights_used':False,'shape_class_assumed':None,
                 'object_count':len(self.objects),'objects':self.objects,'depth_surface_invented':False,
                 'geometry_proposal_training_views':[records[i]['stem'] for i in self.training],
@@ -214,14 +222,16 @@ def build_selector(directory,records,K,intrinsics,volume,config,device='cpu',pro
     if not options.get('automatic_rgbd',False):return None
     root=Path(directory)
     excluded=[r['stem'] for r in records if not r.get('pose_valid')]
+    stride=int(config.get('reconstruction',{}).get('holdout_stride',5))
     # Preserve capture indices before dropping invalid poses: the hold-out split
     # must not shift when a tracker rejects an intermediate frame.
-    records=[dict(r,sequence_index=r.get('sequence_index',i)) for i,r in enumerate(records) if r.get('pose_valid')]
+    records=[dict(r,sequence_index=r.get('sequence_index',i),geometry_holdout=r.get('geometry_holdout',
+        bool(stride and r.get('sequence_index',i)%stride==stride-1) if len(records)>=10 else None))
+        for i,r in enumerate(records) if r.get('pose_valid')]
     if len(records)<3:return None
     files=[root/folder/f"{r['stem']}.png" for r in records for folder in ['color','depth_raw']]
     if not all(p.is_file() for p in files):return None
     stats=[(str(p.resolve()),p.stat().st_mtime_ns,p.stat().st_size) for p in files]
-    stride=int(config.get('reconstruction',{}).get('holdout_stride',5))
     key=hashlib.sha256(json.dumps([VERSION,records,intrinsics,volume,options,stride,stats],sort_keys=True).encode()).hexdigest()
     if key not in _CACHE:
         selector=RGBDSelector(root,records,K,intrinsics,volume,options,device,stride,key,progress,cancelled)

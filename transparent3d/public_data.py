@@ -12,6 +12,8 @@ import zlib
 import threading
 from transparent3d.scene import write_json
 
+DATA_SUFFIXES=('.png','.jpg','.json','.npy','.ply','.txt','.yaml','.yml')
+
 
 CATALOG={
     'transcg':{'url':'https://graspnet.net/transcg','license':'CC-BY-NC-SA-4.0',
@@ -72,7 +74,7 @@ class HTTPRangeFile(io.RawIOBase):
         for name in names:
             info=archive.getinfo(name);path=Path(name)
             if path.is_absolute() or '..' in path.parts:raise ValueError('Tên archive không an toàn.')
-            if path.suffix.lower() not in ('.png','.jpg','.json','.npy','.ply','.txt') or info.file_size>32*1024**2:
+            if path.suffix.lower() not in DATA_SUFFIXES or info.file_size>32*1024**2:
                 raise ValueError('Chỉ tải thành viên dữ liệu có kích thước trong giới hạn.')
             if (output/path).exists():continue
             # ZIP local header = 30 bytes + encoded name + extra. Use the
@@ -118,7 +120,7 @@ def extract_members(archive,names,output):
     for name in names:
         path=Path(name)
         if path.is_absolute() or '..' in path.parts:raise ValueError('Tên archive không an toàn.')
-        if path.suffix.lower() not in ('.png','.jpg','.json','.npy','.ply','.txt'):raise ValueError('Chỉ nhập dữ liệu, không nhập mã hoặc checkpoint.')
+        if path.suffix.lower() not in DATA_SUFFIXES:raise ValueError('Chỉ nhập dữ liệu, không nhập mã hoặc checkpoint.')
         info=archive.getinfo(name)
         if info.file_size>32*1024**2:raise ValueError('File dữ liệu riêng lẻ vượt 32 MB.')
         target=output/path

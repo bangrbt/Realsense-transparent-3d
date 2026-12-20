@@ -9,15 +9,30 @@ import numpy as np
 
 def resolve_mask_checkpoint(directory,checkpoint,options):
     if checkpoint: return str(checkpoint)
-    if not options.get('use_scene_model',True): return None
     directory=Path(directory);manifest=directory/'segmentation_model.json'
-    if not manifest.is_file(): return None
-    data=json.loads(manifest.read_text(encoding='utf-8'))
-    if data.get('format')!='transparent3d-scene-mask-v1': raise ValueError('Sai định dạng model phân đoạn của phiên.')
-    path=directory/data['checkpoint']
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=data.get('sha256'):
-        raise ValueError('Model của phiên bị thiếu hoặc đã đổi. Huấn luyện lại hoặc bỏ chọn dùng mạng của phiên.')
-    return str(path)
+    if options.get('use_scene_model',True) and manifest.is_file():
+        data=json.loads(manifest.read_text(encoding='utf-8'))
+        if data.get('format')!='transparent3d-scene-mask-v1': raise ValueError('Sai định dạng model phân đoạn của phiên.')
+        path=directory/data['checkpoint']
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=data.get('sha256'):
+            raise ValueError('Model của phiên bị thiếu hoặc đã đổi. Huấn luyện lại hoặc bỏ chọn dùng mạng của phiên.')
+        return str(path)
+    automatic=options.get('automatic_checkpoint')
+    if automatic:
+        from transparent3d.config import ROOT
+        candidate=Path(automatic)
+        if not candidate.is_absolute():candidate=ROOT/candidate
+        report=candidate.with_suffix('.json')
+        if candidate.is_file() and report.is_file():
+            metadata=json.loads(report.read_text())
+            groups=metadata.get('protocol',{}).get('object_ids',{})
+            train=set(groups.get('train',[]));validation=set(groups.get('validation',[]));test=set(groups.get('test',[]))
+            independent=bool(train and validation and test and not(train&validation or train&test or validation&test))
+            if (independent and metadata.get('test_used_for_model_selection') is False
+                and metadata.get('public_validation_iou',0)>=options.get('automatic_model_min_iou',.8)
+                and metadata.get('checkpoint_sha256')==hashlib.sha256(candidate.read_bytes()).hexdigest()):
+                return str(candidate)
+    return None
 
 
 def clean_scene_mask(mask,topology_prior='preserve_all'):
@@ -111,7 +126,7 @@ def classical_segment(bgr, roi, options, background=None, foreground=None, negat
                 cv2.drawContours(mask, [contour], -1, 0, -1)
     mask[roi == 0] = 0
     # Require seeds; do not manufacture a full foreground silhouette from a blank ROI.
-    if np.count_nonzero(mask) > 30:
+    if np.count_nonzero(mask) > 30 and options.get('rgb_refinement','geometric')=='grabcut':
         labels = np.full(gray.shape, cv2.GC_BGD, np.uint8)
         labels[roi > 0] = cv2.GC_PR_BGD
         labels[mask > 0] = cv2.GC_PR_FGD
@@ -142,37 +157,91 @@ def classical_segment(bgr, roi, options, background=None, foreground=None, negat
 class LearnedSegmenter:
     def __init__(self, checkpoint, device):
         import torch
-        from transparent3d.networks import Transparent3DMaskNet
+        from transparent3d.networks import mask_model_from_state
         self.device = device
         state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-        if state.get('format') != Transparent3DMaskNet.format_name or state.get('pretrained_weights_used') is not False:
-            raise ValueError('Chỉ nhận checkpoint Transparent3DMaskNet được huấn luyện bởi dự án này.')
-        self.model = Transparent3DMaskNet().to(device)
-        self.model.load_state_dict(state['state_dict'], strict=True)
+        self.model = mask_model_from_state(state).to(device)
         self.model.eval()
         self.size = state['image_size']
         self.checkpoint = str(checkpoint)
         self.data_origin = state.get('data_origin','unknown')
+        self.real_glass_generalization_verified=bool(state.get('real_glass_generalization_verified',False))
+        self.preprocessing=state.get('preprocessing','native_features_v1')
+        self.geometric_schema=state.get('geometric_schema','table_homography_v1')
+        self.normal_supervision_available=state.get('normal_supervision_available',True)
+        self.inference_fusion=state.get('inference_fusion','single')
         self.topology_prior=state.get('topology_prior','preserve_all')
         self.probability_threshold=float(state.get('probability_threshold',.5))
+        self.coarse=None
+        if 'coarse_rgb_checkpoint' in state:
+            coarse=state['coarse_rgb_checkpoint']
+            if any(c.get('geometric_schema')!='rgb_only_v1' or c.get('normal_supervision_available',True)
+                   or c.get('preprocessing')!='canonical_model_pixels_v2' or c.get('inference_fusion')!='single'
+                   for c in (state,coarse)):
+                raise ValueError('Chỉ kết hợp hai MaskNet RGB cùng chuẩn, không dùng normal.')
+            self.coarse=mask_model_from_state(coarse).to(device).eval()
+            self.coarse_size=coarse['image_size']
+        self.auxiliary={}
         if not 0<self.probability_threshold<1: raise ValueError('Ngưỡng model không hợp lệ.')
 
-    def segment(self, bgr, roi, background=None):
+    def segment(self, bgr, roi, background=None, geometric=None):
         import torch
         if roi is None or roi.shape != bgr.shape[:2]: raise ValueError('ROI không khớp RGB.')
         if background is not None and background.shape != bgr.shape: raise ValueError('Nền không khớp RGB.')
         x0,y0,x1,y1 = roi_bounds(roi)
         cropped = bgr[y0:y1,x0:x1]
         reference = background[y0:y1,x0:x1] if background is not None else None
+        if self.model.input_channels==7:
+            if geometric is None and self.geometric_schema=='rgb_only_v1':geometric=np.zeros((7,*bgr.shape[:2]),np.float32)
+            if geometric is None or geometric.shape!=(7,*bgr.shape[:2]):
+                raise ValueError('MaskNet đa kênh cần RGB-D/homography theo cùng tọa độ ảnh.')
+            from transparent3d.mask_features import prepare_mask_features
+            values=prepare_mask_features(bgr,geometric,self.size,(x0,y0,x1,y1),self.preprocessing)
+            if self.geometric_schema=='rgb_only_v1':values[4:]=0
+        else:values=feature_tensor(cropped,self.size,reference)
         with torch.inference_mode():
-            values = torch.tensor(feature_tensor(cropped,self.size,reference)[None],device=self.device)
-            prediction = self.model(values).sigmoid()[0,0].cpu().numpy()
+            from transparent3d.mask_inference import run_mask_model
+            if self.coarse is not None:
+                def mirrored(model,features):
+                    inputs=torch.tensor(features[None],device=self.device)
+                    out=model(torch.cat([inputs,inputs.flip(-1)]))
+                    return {k:(out[k][:1].sigmoid()+out[k][1:].flip(-1).sigmoid())*.5
+                            for k in ('mask','boundary')}
+                low=prepare_mask_features(bgr,geometric,self.coarse_size,(x0,y0,x1,y1),self.preprocessing)
+                low[4:]=0
+                first=mirrored(self.coarse,low)
+                second=mirrored(self.model,values)
+                def combine(key):
+                    maps=[cv2.resize(v[key][0,0].cpu().numpy(),(x1-x0,y1-y0)) for v in (first,second)]
+                    return (maps[0]+maps[1])*.5
+                prediction=combine('mask')
+                boundary=np.zeros((1,*bgr.shape[:2]),np.float32)
+                boundary[0,y0:y1,x0:x1]=combine('boundary')
+                self.auxiliary={'boundary':boundary}
+                output=None
+            else:
+                probability,output=run_mask_model(self.model,torch.tensor(values[None],device=self.device),self.inference_fusion)
+                prediction = probability[0,0].cpu().numpy()
+                self.auxiliary={}
+            if isinstance(output,dict):
+                for name in ('boundary','normal'):
+                    if name=='normal' and not self.normal_supervision_available:continue
+                    small=(output[name].sigmoid() if name=='boundary' else output[name])[0].cpu().numpy()
+                    full=np.zeros((small.shape[0],*bgr.shape[:2]),np.float32)
+                    for c in range(len(small)):full[c,y0:y1,x0:x1]=cv2.resize(small[c],(x1-x0,y1-y0))
+                    if name=='normal':full/=np.maximum(np.linalg.norm(full,axis=0,keepdims=True),1e-8)
+                    self.auxiliary[name]=full
         probability = np.zeros(bgr.shape[:2],np.float32)
         probability[y0:y1,x0:x1] = cv2.resize(prediction,(x1-x0,y1-y0))
         mask = np.uint8((probability>=self.probability_threshold)&(roi>0))*255
         mask=clean_scene_mask(mask,self.topology_prior)
         return mask, {'method':'own_Transparent3DMaskNet','checkpoint':self.checkpoint,
                       'data_origin':self.data_origin,
+                      'real_glass_generalization_verified':self.real_glass_generalization_verified,
+                      'preprocessing':self.preprocessing,
+                      'geometric_schema':self.geometric_schema,
+                      'normal_predictions_exported':bool('normal' in self.auxiliary),
+                      'inference_fusion':'mean_two_scale_flip_rgb' if self.coarse is not None else self.inference_fusion,
                       'probability_threshold':self.probability_threshold,
                       'topology_prior':self.topology_prior,
                       'pretrained_weights_used':False,'background_supplied':background is not None,

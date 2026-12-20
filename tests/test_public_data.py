@@ -135,7 +135,26 @@ class PublicDataTests(unittest.TestCase):
             loaded=load_scene(output,cfg,masks_dir=output/'labels')
             self.assertTrue(all(v.provenance.get('partial_image_silhouette') for v in loaded.views))
             np.testing.assert_allclose(loaded.views[0].depth_m,raw,atol=1e-6)
+            # An explicitly calibrated partial camera also observes a partial
+            # AUTOMATIC silhouette; the permission does not depend on GT input.
+            from types import SimpleNamespace
+            from unittest.mock import Mock
+            stub=output/'transparent3d_stub.pt';stub.write_bytes(b'unit-test-only')
+            fake=SimpleNamespace(model=SimpleNamespace(input_channels=5),auxiliary={},
+                segment=Mock(return_value=(mask,{'method':'own_test_predictor'})))
+            with patch('transparent3d.scene.LearnedSegmenter',return_value=fake):
+                inferred=load_scene(output,cfg,checkpoint=stub)
+            self.assertTrue(all(v.provenance.get('partial_image_silhouette') for v in inferred.views))
             for frame in frames:frame['allow_partial_silhouette']=False
             write_json(output/'frames.json',frames)
             with self.assertRaises(ValueError):load_scene(output,cfg,masks_dir=output/'labels')
             with self.assertRaises(ValueError):import_transcg(source,6,output)
+            # Changing scoring masks cannot alter the support plane, camera
+            # transforms, or which camera views are admitted by the importer.
+            for path in scene.glob('*/depth1-gt-mask.png'):
+                cv2.imwrite(str(path),np.full((120,160),255,np.uint8))
+            second=root/'imported_changed_gt';again=import_transcg(source,6,second)
+            self.assertIn('publisher masks not used',again['support_plane_source'])
+            reread=read_json(second/'frames.json')
+            self.assertEqual([r['stem'] for r in reread],[r['stem'] for r in frames])
+            for a,b in zip(frames,reread):np.testing.assert_allclose(a['T_cam_from_world'],b['T_cam_from_world'])

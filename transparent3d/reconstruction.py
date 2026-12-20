@@ -13,7 +13,7 @@ from transparent3d.config import FitConfig, select_device
 from transparent3d.geometry import project
 from transparent3d.networks import Transparent3DSDF, eikonal_loss
 from transparent3d.tetrahedra import Tetrahedra
-from transparent3d.rendering import project_vertices, hard_silhouette, soft_silhouette
+from transparent3d.rendering import project_vertices, hard_silhouette, soft_silhouette,clip_mesh_near_plane
 from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes, component_diagnostics, clean_surface
 from transparent3d.scene import write_json
 from transparent3d.quality import capture_quality, reconstruction_quality, geometry_view_split
@@ -80,23 +80,45 @@ def training_view(view, K, size, device, bounds=None, focus=False):
     sx, sy = width/w, height/h
     intrinsic[0] *= sx; intrinsic[1] *= sy
     intrinsic[0, 2] += .5*sx-.5; intrinsic[1, 2] += .5*sy-.5
-    target = cv2.resize(cropped.astype(np.float32), (width, height), interpolation=cv2.INTER_NEAREST)
-    valid=(np.ones_like(target) if view.valid_mask is None else cv2.resize(
-        view.valid_mask[y0:y1,x0:x1].astype(np.float32),(width,height),interpolation=cv2.INTER_NEAREST))
+    # Match the half-pixel intrinsic transform above. Preserve subpixel coverage
+    # and exclude unknown samples from both foreground and background.
+    def coverage(binary):
+        return cv2.resize(np.float32(binary > 0), (width, height), interpolation=cv2.INTER_AREA)
+    if view.valid_mask is None:
+        target = coverage(cropped)
+        valid = np.ones_like(target)
+    else:
+        observed = view.valid_mask[y0:y1,x0:x1] > 0
+        valid = coverage(observed)
+        target = coverage((cropped > 0) & observed) / np.maximum(valid, 1e-8)
     distance = cv2.distanceTransform(np.uint8((target < .5)&(valid>.5)), cv2.DIST_L2, 5)
-    return {'crop_xywh': [int(x0),int(y0),int(w),int(h)], 'full_image_area_weight':float(w*h/(full_w*full_h)),
+    inside_distance=cv2.distanceTransform(np.uint8(target>.5),cv2.DIST_L2,5)
+    result={'crop_xywh': [int(x0),int(y0),int(w),int(h)], 'full_image_area_weight':float(w*h/(full_w*full_h)),
             'pose': torch.tensor(view.pose, dtype=torch.float32, device=device),
             'K': torch.tensor(intrinsic, dtype=torch.float32, device=device), 'shape': (height, width),
             'target': torch.tensor(target, device=device),
             'valid_mask':torch.tensor(valid,device=device),
-            'distance': torch.tensor(distance/max(height, width), device=device)}
+            'distance': torch.tensor(distance/max(height, width), device=device),
+            'edt_distance':torch.tensor((distance+inside_distance)/max(height,width),device=device)}
+    if view.normal is not None:
+        normal=np.stack([cv2.resize(c[y0:y1,x0:x1],(width,height)) for c in view.normal])
+        normal/=np.maximum(np.linalg.norm(normal,axis=0,keepdims=True),1e-8)
+        weight=np.clip(inside_distance/3,0,1)*valid
+        glare=cv2.resize((view.image[y0:y1,x0:x1].max(-1)>245).astype(np.float32),(width,height))
+        weight*=1-.8*glare
+        if view.boundary is not None:weight*=1-np.clip(cv2.resize(view.boundary[0,y0:y1,x0:x1],(width,height)),0,1)
+        if view.feature_confidence is not None:weight*=.2+.8*np.clip(cv2.resize(view.feature_confidence[y0:y1,x0:x1],(width,height)),0,1)
+        result['normal']=torch.tensor(normal,device=device)
+        result['normal_weight_map']=torch.tensor(weight,device=device)
+    return result
 
 
 @torch.no_grad()
 def image_iou(vertices, faces, views):
     values = []
     for view in views:
-        predicted = hard_silhouette(project_vertices(vertices, view['pose'], view['K']), faces, view['shape'])
+        clipped,triangles=clip_mesh_near_plane(vertices,faces,view['pose'])
+        predicted = hard_silhouette(project_vertices(clipped, view['pose'], view['K']), triangles, view['shape'])
         truth = view['target'] > .5
         valid=view.get('valid_mask',torch.ones_like(view['target']))>.5
         values.append(float((predicted & truth & valid).sum()/((predicted | truth)&valid).sum().clamp_min(1)))
@@ -124,17 +146,16 @@ def checked_step(model, optimizer, grid,center=None,scale=None,support_floor=Tru
     raise ValueError('Tối ưu làm mất bề mặt. Kiểm tra ROI/pose/mask, hoặc giảm learning_rate.')
 
 
-def reconstruct(scene, config, device_name, directory, progress=None, cancelled=None):
+def reconstruct(scene, config, device_name, directory, progress=None, cancelled=None, refractive_hook=None):
     import open3d as o3d
     config.validate(); device = select_device(device_name)
+    if config.refractive_weight and refractive_hook is None:
+        raise ValueError('Cần cung cấp refractive_hook đã kiểm chứng hoặc giữ refractive_weight=0.')
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
     if len(scene.views) < 3:
         raise ValueError('Cần ít nhất ba mask có pose khác nhau.')
-    centers = np.array([-v.pose[:3, :3].T@v.pose[:3, 3] for v in scene.views])
-    azimuths = np.sort(np.degrees(np.arctan2(centers[:, 1], centers[:, 0])) % 360)
-    gap = float(np.diff(np.r_[azimuths, azimuths[0]+360]).max())
-    if gap > 240:
-        raise ValueError('Các góc chưa bao quanh vật. Thu thêm ảnh phía còn lại.')
+    from transparent3d.quality import reconstruction_preflight
+    preflight=reconstruction_preflight([v.pose for v in scene.views],config.max_azimuth_gap_deg,config.allow_incomplete_coverage)
     # Reserve observations by immutable capture order BEFORE pose-dependent
     # direction filtering, so changing pose estimates cannot change the test set.
     training,heldout=geometry_view_split(scene.views,config.holdout_stride)
@@ -146,7 +167,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         rim=observed_rim(scene,training)
     ceiling_m=rim['height_m']+.001 if rim.get('accepted') else None
     from transparent3d.depth_constraints import reliable_depth,surface_depth_loss
-    depth_evidence=reliable_depth(scene,training,cancelled=cancelled) if config.depth_weight else None
+    depth_evidence=reliable_depth(scene,training,cancelled=cancelled,allow_interior_depth=config.allow_interior_depth) if config.depth_weight else None
     center = np.array([0.,0.,scene.height*.5],np.float32)
     scale = float(np.sqrt(scene.radius**2+(scene.height*.5)**2)/.72)
     if config.workspace_bounds:
@@ -223,7 +244,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             break
         selected = rng.choice(len(views), min(config.batch_views, len(views)), replace=False)
         sigma = 1.25-.65*iteration/config.iterations
-        mask_value=0.;contour_value=0.;world_gradient=torch.zeros_like(world)
+        mask_value=0.;contour_value=0.;edt_value=0.;world_gradient=torch.zeros_like(world)
+        predicted_normal_loss=world.sum()*0
         pose_gradient=torch.zeros_like(pose_model.offsets) if pose_model is not None else None
         fit_poses=pose_model is not None and iteration>=focus_start
         for i in selected:
@@ -236,31 +258,42 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                 area_weight=1. if config.normalize_mask_loss else view['full_image_area_weight']
                 term=weight*area_weight*mask_mse(prediction,view['target'],config.alpha(iteration),view['valid_mask'])/normalizer
                 contour=weight*area_weight*(prediction*view['distance']*view['valid_mask']).mean()/normalizer
-                value=term+config.contour_weight*contour
+                from transparent3d.detail_losses import edt_loss,field_normal_loss
+                edt=weight*area_weight*edt_loss(prediction,view['target'],view['edt_distance'],view['valid_mask'])/normalizer
+                value=term+config.contour_weight*contour+config.edt_weight*edt
                 if fit_poses:
                     gradient,pose_derivative=torch.autograd.grad(value,(world,pose_model.offsets))
                     pose_gradient+=pose_derivative.detach()
                 else:gradient=torch.autograd.grad(value,world)[0]
                 world_gradient+=gradient.detach()
                 mask_value+=float(term.detach());contour_value+=float(contour.detach())
+                edt_value+=float(edt.detach())
+                if config.predicted_normal_weight:
+                    normal_pose=pose_model.pose(training[i]) if fit_poses else view['pose']
+                    predicted_normal_loss=predicted_normal_loss+weight*field_normal_loss(model,surface,view,center_t,scale_t,normal_pose)
         regularizer=eikonal_loss(model,surface,scale_t if config.workspace_bounds else None)
         normal_loss=normal_consistency(world,faces) if config.normal_weight else world.sum()*0
         pose_loss=pose_model.regularizer() if fit_poses else world.sum()*0
         below=torch.relu(-world[:,2]-.001)
         plane_loss=(below/.005).square().sum()/(below>0).sum().clamp_min(1)+torch.relu((world[:,2].min()-.002)/.01).square()
         depth_loss=world.sum()*0
+        from transparent3d.detail_losses import refractive_extension
+        refraction=refractive_extension(refractive_hook,config.refractive_weight,model=model,scene=scene,surface=world,iteration=iteration)
         if depth_evidence is not None and len(depth_evidence.view_ids):
             ids=rng.choice(len(depth_evidence.view_ids),min(256,len(depth_evidence.view_ids)),replace=False)
             points=depth_evidence.world_points(scene,pose_model if fit_poses else None,device,ids)
             depth_loss=surface_depth_loss(model,points,center_t,scale_t)
         total_value=(mask_value+config.contour_weight*contour_value+config.eikonal_weight*float(regularizer.detach())
                      +config.normal_weight*float(normal_loss.detach())+config.pose_prior_weight*float(pose_loss.detach())
-                     +config.support_plane_weight*float(plane_loss.detach())+config.depth_weight*float(depth_loss.detach()))
+                     +config.support_plane_weight*float(plane_loss.detach())+config.depth_weight*float(depth_loss.detach())
+                     +config.edt_weight*edt_value+config.predicted_normal_weight*float(predicted_normal_loss.detach())
+                     +config.refractive_weight*float(refraction.detach()))
         if not np.isfinite(total_value): raise ValueError('Loss không hữu hạn. Kiểm tra dữ liệu và learning_rate.')
         # Each renderer graph is freed before the next view. Backpropagate the
         # accumulated vector-Jacobian product through the shared field once.
         proxy=((world*world_gradient).sum()+config.eikonal_weight*regularizer+config.normal_weight*normal_loss
-               +config.support_plane_weight*plane_loss+config.depth_weight*depth_loss)
+               +config.support_plane_weight*plane_loss+config.depth_weight*depth_loss
+               +config.predicted_normal_weight*predicted_normal_loss+config.refractive_weight*refraction)
         if fit_poses:
             proxy=proxy+(pose_model.offsets*pose_gradient).sum()+config.pose_prior_weight*pose_loss
             pose_optimizer.zero_grad(set_to_none=True)
@@ -278,7 +311,8 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                             'total': total_value, 'mask': mask_value,
                             'eikonal': float(regularizer.detach()), 'contour': contour_value,
                             'normal_consistency':float(normal_loss.detach()),'pose_prior':float(pose_loss.detach()),
-                            'support_plane':float(plane_loss.detach()),'validated_depth':float(depth_loss.detach())})
+                            'support_plane':float(plane_loss.detach()),'validated_depth':float(depth_loss.detach()),
+                            'edt':edt_value,'predicted_normal':float(predicted_normal_loss.detach()),'refraction':float(refraction.detach())})
     if best_state is not None:
         model.load_state_dict(best_state)
         if best_pose_state is not None:
@@ -287,11 +321,35 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             sdf,deformation=model(grid.points);deformed=grid.points+deformation
             if config.support_plane_weight:sdf=support_field(sdf,deformed,center_t,scale_t)
             if ceiling_m is not None:sdf=ceiling_field(sdf,deformed,center_t,scale_t,ceiling_m)
+    narrow_band={'enabled':False}
+    if config.narrow_band_export_resolution:
+        from transparent3d.narrow_band import NarrowBandGrid,evaluate_field
+        coarse=Tetrahedra(config.grid_resolution,device)
+        with torch.no_grad():
+            coarse_sdf,coarse_delta=evaluate_field(model,coarse.points)
+            if config.support_plane_weight:coarse_sdf=support_field(coarse_sdf,coarse.points+coarse_delta,center_t,scale_t)
+            if ceiling_m is not None:coarse_sdf=ceiling_field(coarse_sdf,coarse.points+coarse_delta,center_t,scale_t,ceiling_m)
+            grid=NarrowBandGrid(coarse,coarse_sdf,config.narrow_band_export_resolution,config.narrow_band_epsilon)
+            sdf,deformation=evaluate_field(model,grid.points);deformed=grid.points+deformation
+            if config.support_plane_weight:sdf=support_field(sdf,deformed,center_t,scale_t)
+            if ceiling_m is not None:sdf=ceiling_field(sdf,deformed,center_t,scale_t,ceiling_m)
+        grid_resolution=grid.resolution;narrow_band=dict(grid.report,enabled=True,coarse_resolution=config.grid_resolution)
     # Intersections in float64 avoid rounding tiny neighbouring mesh edges together.
     precise, triangles = grid.surface(deformed.detach().double(), sdf.detach().double())
     vertices = (precise*scale_t.double()+center_t.double()).cpu().numpy()
     mesh = make_mesh(vertices, triangles.cpu().numpy())
     mesh,mesh_cleanup=clean_surface(mesh)
+    detail={'accepted':False,'reason':'disabled'}
+    detail_surface=None
+    if config.refine_calibrated_contours:
+        from transparent3d.contour_field import refine
+        mesh,detail=refine(mesh,scene,training,center,scale,bool(config.support_plane_weight),ceiling_m,cancelled)
+        if detail['accepted']:
+            vertices=np.asarray(mesh.vertices)
+            detail_surface={'vertices_m':torch.from_numpy(vertices.copy()),
+                            'faces':torch.from_numpy(np.asarray(mesh.triangles).copy())}
+            detail['prior_cleanup']=mesh_cleanup
+            mesh_cleanup=detail['cleanup']
     if depth_evidence is not None and len(depth_evidence.view_ids):
         points=depth_evidence.world_points(scene,pose_model,device).detach().cpu().numpy()
         cloud=o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points));cloud.paint_uniform_color([.2,.8,.3])
@@ -308,6 +366,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         for index,view in enumerate(scene.views):
             pose=pose_model.pose(index).detach().cpu().numpy()
             records.append({'stem':view.name,'T_cam_from_world':pose.tolist(),
+                            'geometry_holdout':index in heldout,
                             'sequence_index':view.sequence_index if view.sequence_index is not None else index,
                             'input_T_cam_from_world':view.pose.tolist(),'pose_valid':True,
                             'pose_source':'silhouette_joint_estimated','pose_quality':pose_corrections['per_view'][view.name]})
@@ -351,9 +410,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             raise OSError('Không xuất được mesh.')
     o3d.io.write_point_cloud(str(directory/'points.ply'), mesh.sample_points_uniformly(20000))
     torch.save({'format': Transparent3DSDF.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),
+                'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),'narrow_band':narrow_band,
                 'frequency_bands':model.frequency_bands,'hidden_width':model.hidden_width,'mesh_grid_resolution':grid_resolution,
-                'mesh_cleanup':mesh_cleanup,
+                'mesh_cleanup':mesh_cleanup,'refined_surface':detail_surface,'contour_refinement':detail,
                 'support_plane_clip_m':.001 if config.support_plane_weight else None,
                 'rgb_rim_ceiling_m':ceiling_m,
                 'settings': config.to_dict(), 'pretrained_weights_used': False}, directory/'transparent3d_scene_sdf.pt')
@@ -363,6 +422,11 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     ious = [value['iou'] for value in per_view.values() if value['split'] == 'train']
     test_ious = [value['iou'] for value in per_view.values() if value['split'] == 'held_out_view']
     report = {'capture_quality': capture_quality([v.pose for v in scene.views],scene.height),
+              'coverage_preflight':preflight,
+              'contour_refinement':detail,
+              'auto_qc':scene.auto_qc,'narrow_band':narrow_band,
+              'detail_supervision':{'predicted_normal_views':sum(v.normal is not None for v in scene.views),
+                                    'interior_depth_allowed':config.allow_interior_depth,'refractive_hook_enabled':bool(config.refractive_weight)},
               'pose_refinement':scene.pose_refinement,
               'joint_pose_corrections':pose_corrections,
               'mesh_cleanup':mesh_cleanup,
@@ -370,6 +434,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'initialization':initialization,
               'surface_evidence':evidence_report,
               'support_plane_clip_m':.001 if config.support_plane_weight else None,
+              'renderer_camera_near_clip_m':.0101,
               'rgb_rim_constraint':rim,
               'rgb_rim_ceiling_m':ceiling_m,
               'depth_evidence':depth_evidence.report if depth_evidence is not None else {'status':'disabled'},
@@ -392,7 +457,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'mesh_grid_resolution':grid_resolution,'grid_cell_mm':(np.broadcast_to(scale,(3,))*2/grid_resolution*1000).tolist(),
               'iterations': config.iterations, 'elapsed_seconds': round(time.perf_counter()-started, 3),
               'settings': config.to_dict(), 'per_view': per_view, 'median_iou': float(np.median(ious)),
-              'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': gap,
+              'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': preflight['max_azimuth_gap_deg'],
               'watertight': mesh.is_watertight(), 'self_intersecting': mesh.is_self_intersecting(),
               'object_count': len(objects), 'components': component_diagnostics(objects), 'optimizer_backtracks': retries,
               'optimizer_stability':{'cosine_end_ratio':config.learning_rate_end_ratio,'gradient_clip_norm':config.gradient_clip_norm,
@@ -414,8 +479,12 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     report['quality']=reconstruction_quality(per_view,report['workspace_edge_touched'],report['contains_estimated_poses'],
         report['watertight'],report['self_intersecting'],report['surface_z_bounds_mm'] if config.support_plane_weight else None,
         capture_information=report['capture_quality'])
+    from transparent3d.auto_qc import coverage
+    report['cavity_view_coverage']=coverage(scene.views)
+    report['cavity_view_warning']=('Thiếu góc cao 60–85° phía trên mặt bàn; lòng sâu và độ dày chưa được xác nhận.'
+        if report['cavity_view_coverage']['high_elevation_views']==0 else None)
     proposed_counts=sorted({int(v.provenance['object_count']) for v in scene.views
-                           if v.provenance.get('method')=='own_RGBD_multiview_graphcut' and 'object_count' in v.provenance})
+                           if v.provenance.get('method') in ('own_RGBD_multiview_graphcut','own_RGBD_multiview_geometric') and 'object_count' in v.provenance})
     report['automatic_proposal_object_counts']=proposed_counts
     if len(proposed_counts)==1 and len(objects)!=proposed_counts[0]:
         report['quality']['status']='needs_review'
@@ -445,7 +514,7 @@ def _plot_history(directory, history, iou_history):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     figure = Figure(figsize=(11, 3.5), constrained_layout=True); FigureCanvasAgg(figure)
     losses, alpha, iou = figure.subplots(1, 3)
-    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior','support_plane','validated_depth'):
+    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior','support_plane','validated_depth','edt','predicted_normal'):
         if any(row.get(key,0) for row in history):
             losses.plot([v['iteration'] for v in history], [v.get(key,0) for v in history], label=key)
     losses.legend(); losses.set(xlabel='Step', ylabel='Raw loss terms')
@@ -459,10 +528,29 @@ def mesh_from_checkpoint(checkpoint, resolution=None, device_name='cpu'):
     state = torch.load(checkpoint, map_location='cpu', weights_only=True)
     if state.get('format') != Transparent3DSDF.format_name or state.get('pretrained_weights_used') is not False:
         raise ValueError('Checkpoint không phải Transparent3DSDF của dự án.')
-    grid = Tetrahedra(resolution or state.get('mesh_grid_resolution',state['settings']['grid_resolution']), device)
+    if state.get('refined_surface') is not None:
+        if resolution is not None:
+            raise ValueError('Mesh tinh chỉnh dùng lưới riêng. Bỏ resolution để khôi phục đúng bề mặt đã xuất.')
+        surface=state['refined_surface']
+        return make_mesh(surface['vertices_m'].numpy(),surface['faces'].numpy())
+    band=state.get('narrow_band',{})
+    grid = (None if resolution is None and band.get('enabled') else
+            Tetrahedra(resolution or state.get('mesh_grid_resolution',state['settings']['grid_resolution']), device))
     model = Transparent3DSDF(state['cell_size'],state.get('frequency_bands',2),state.get('hidden_width',96)).to(device); model.load_state_dict(state['state_dict'])
     with torch.no_grad():
-        sdf, delta = model(grid.points)
+        from transparent3d.narrow_band import evaluate_field,NarrowBandGrid
+        band=state.get('narrow_band',{})
+        if resolution is None and band.get('enabled'):
+            coarse=Tetrahedra(band['coarse_resolution'],device)
+            values,offsets=evaluate_field(model,coarse.points)
+            if state.get('support_plane_clip_m') is not None:
+                values=support_field(values,coarse.points+offsets,torch.as_tensor(state['center_m'],device=device),
+                    torch.as_tensor(state['scale_m'],device=device),state['support_plane_clip_m'])
+            if state.get('rgb_rim_ceiling_m') is not None:
+                values=ceiling_field(values,coarse.points+offsets,torch.as_tensor(state['center_m'],device=device),
+                    torch.as_tensor(state['scale_m'],device=device),state['rgb_rim_ceiling_m'])
+            grid=NarrowBandGrid(coarse,values,band['resolution'],band['epsilon'])
+        sdf, delta = evaluate_field(model,grid.points)
         if state.get('support_plane_clip_m') is not None:
             sdf=support_field(sdf,grid.points+delta,torch.as_tensor(state['center_m'],device=device),
                               torch.as_tensor(state['scale_m'],device=device),state['support_plane_clip_m'])

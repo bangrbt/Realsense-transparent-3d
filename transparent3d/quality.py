@@ -3,6 +3,20 @@ import numpy as np
 from transparent3d.geometry import validate_pose
 
 
+def reconstruction_preflight(poses,max_gap_deg=120.,allow_incomplete=False):
+    if not 30<=max_gap_deg<=180:raise ValueError('Ngưỡng gap tái tạo cần thuộc [30,180] độ.')
+    centers=np.array([-validate_pose(p)[:3,:3].T@np.asarray(p)[:3,3] for p in poses])
+    if len(centers)<3:raise ValueError('Cần ít nhất ba vị trí camera.')
+    azimuth=np.sort(np.degrees(np.arctan2(centers[:,1],centers[:,0]))%360)
+    gap=float(np.diff(np.r_[azimuth,azimuth[0]+360]).max());incomplete=gap>max_gap_deg+2.
+    report=dict(max_azimuth_gap_deg=gap,max_allowed_gap_deg=max_gap_deg,numerical_tolerance_deg=2.,
+                mode='partial_coverage_diagnostic' if incomplete else 'coverage_checked',minimum_azimuth_coverage_passed=not incomplete,
+                partial_run_explicitly_requested=bool(allow_incomplete and incomplete))
+    if incomplete and not allow_incomplete:
+        raise ValueError(f'Thiếu góc nhìn: gap phương vị {gap:.1f}° vượt {max_gap_deg:.0f}°. Chụp thêm phía còn thiếu; chưa chạy tái tạo hoàn chỉnh. Lượt chẩn đoán thiếu góc phải bật allow-incomplete-coverage tường minh.')
+    return report
+
+
 def capture_plan(poses,height,options=None):
     """Coverage guide, not an accuracy estimate; azimuth is relative to view 1."""
     options=options or {};levels=np.asarray(options.get('elevation_levels_deg',[20.,40.,60.]),float)
@@ -43,7 +57,9 @@ def capture_plan(poses,height,options=None):
 def geometry_view_split(views, holdout_stride):
     """A pose update or rejected observation cannot move another frame into test."""
     heldout = []
-    if holdout_stride and len(views) >= 10:
+    if holdout_stride and views and all(getattr(v,'geometry_holdout',None) is not None for v in views):
+        heldout=[i for i,v in enumerate(views) if v.geometry_holdout]
+    elif holdout_stride and len(views) >= 10:
         heldout = [i for i, view in enumerate(views)
                    if (view.sequence_index if view.sequence_index is not None else i)
                    % holdout_stride == holdout_stride - 1]
@@ -105,9 +121,13 @@ def capture_quality(poses, height):
     azimuth = np.sort(np.degrees(np.arctan2(relative[:,1],relative[:,0]))%360)
     gaps = np.diff(np.r_[azimuth,azimuth[0]+360]); index = np.argmax(gaps)
     elevation = np.degrees(np.arctan2(relative[:,2],np.linalg.norm(relative[:,:2],axis=1)))
+    above_table=np.degrees(np.arctan2(centers[:,2],np.linalg.norm(centers[:,:2],axis=1)))
+    high=((above_table>=60)&(above_table<=85))
     return {'views':len(poses),'recommended_views':72,'capture_plan':plan,'max_azimuth_gap_deg':float(gaps[index]),
             'suggested_next_azimuth_deg':float((azimuth[index]+gaps[index]/2)%360),
             'elevation_range_deg':[float(elevation.min()),float(elevation.max())],
+            'above_table_elevation_range_deg':[float(above_table.min()),float(above_table.max())],
+            'cavity_high_elevation_views':int(high.sum()),'missing_cavity_high_views':not bool(high.any()),
             'distance_to_volume_center_m':[float(v) for v in [np.linalg.norm(relative,axis=1).min(),np.linalg.norm(relative,axis=1).max()]],
             'multiple_elevations':bool(np.ptp(elevation)>=15),
             'azimuth_coverage_adequate':bool(len(poses)>=12 and gaps[index]<=45),

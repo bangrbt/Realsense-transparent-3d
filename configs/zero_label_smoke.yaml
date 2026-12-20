@@ -1,0 +1,26 @@
+# Small reproducible software smoke; these settings are not a real-glass quality preset.
+base_config: default.yaml
+device: cpu
+pose_refinement:
+  enabled: false
+segmentation:
+  min_area: 12
+auto_qc:
+  enabled: false
+reconstruction:
+  grid_resolution: 12
+  fine_grid_resolution: 16
+  image_size: 48
+  fine_image_size: 64
+  iterations: 80
+  hull_initialization_steps: 40
+  batch_views: 2
+  frequency_bands: 2
+  hidden_width: 64
+  depth_weight: 0.05
+  allow_interior_depth: false
+  predicted_normal_weight: 0.005
+  edt_weight: 0.03
+  rgb_rim_constraints: false
+  narrow_band_export_resolution: 24
+  optimise_estimated_poses: true

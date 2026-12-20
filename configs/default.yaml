@@ -5,6 +5,11 @@ camera:
   width: 1280
   height: 720
   fps: 30
+  auto_usb_profile: true # Chọn theo tốc độ USB thực tế; USB 3 dùng cấu hình phía trên
+  usb2_profile:
+    width: 640
+    height: 480
+    fps: 15
   warmup_frames: 60
   lock_color_controls: true # Khóa giá trị exposure/WB đã đo sau warm-up; khôi phục khi ngắt camera
   spatial_depth_filter: true # Lọc disparity/spatial khi đọc; giữ raw, không lấp lỗ hoặc tái dùng frame cũ
@@ -26,11 +31,19 @@ capture:
   max_angular_speed_deg_s: 3
   stationary_dwell_s: 0.25
 pose_refinement:
+  masknet_exclusion: true
+  masknet_live_max_size: 320 # Giới hạn kích thước tính đặc trưng khi xem trực tiếp
+  bundle_adjustment: true
+  ba_max_points: 200
+  ba_max_evaluations: 60
   enabled: true
   exclude_workspace: true # Pose nền không phụ thuộc mask vật hoặc nhãn tay; loại toàn thể tích ROI
   feature_count: 2500
   require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
 segmentation:
+  rgb_refinement: geometric # GrabCut chỉ bật tường minh khi debug/đối chiếu
+  automatic_checkpoint: models/transparent3d_mask_multitask.pt
+  automatic_model_min_iou: 0.8 # Ngưỡng đăng ký; phải đọc nguồn/scope validation, không chứng minh mọi vật kính
   automatic_rgbd: true # Chọn vật đa góc từ depth, sau đó đặt viền theo RGB; không cần nhãn tay
   selection_resolution: 80
   depth_consensus: 0.75
@@ -46,8 +59,15 @@ segmentation:
   projected_background: true # Tái chiếu nền đục RGB-D, loại toàn bộ thể tích vật
   background_model: rgbd
   adaptive_threshold: true
-  # No checkpoint is loaded unless explicitly selected by the user.
+  # Checkpoint tự chọn phải có report validation và SHA-256 khớp; có thể chọn file của dự án tường minh.
 reconstruction:
+  allow_interior_depth: false # Depth trong kính chỉ là đặc trưng phân đoạn, không là bề mặt/carving
+  edt_weight: 0.03
+  predicted_normal_weight: 0.02
+  refractive_weight: 0.0 # Hook tương lai, chưa có Snell loss được kiểm chứng
+  narrow_band_export_resolution: 0 # Opt-in xuất lưới mịn quanh zero-crossing, không suy ra độ dày chưa quan sát
+  narrow_band_epsilon: 0.12
+  refine_calibrated_contours: true # Chỉ nhận khi đủ pose hiệu chuẩn và IoU train tăng
   grid_resolution: 48
   image_size: 192
   iterations: 1200
@@ -61,6 +81,8 @@ reconstruction:
   seed: 17
   crop_to_volume: true # Giữ chi tiết vật nhỏ; chiếu đúng K của vùng chứa toàn lưới
   holdout_stride: 5 # ≥10 views: mỗi góc thứ 5 chỉ dùng đánh giá
+  max_azimuth_gap_deg: 120 # Chặn đầu vào thiếu cả một phía trước khi tối ưu/export
+  allow_incomplete_coverage: false # Chỉ bật tường minh cho chẩn đoán, không coi là tái tạo đầy đủ
   fine_grid_resolution: 64
   fine_image_size: 256
   refine_after_fraction: 0.5
@@ -78,6 +100,12 @@ reconstruction:
   hull_initialization_steps: 300 # Khởi tạo SDF theo visual hull của cảnh, không dùng CAD
   depth_weight: 0.05 # Chỉ depth qua kiểm tra đa góc; bỏ qua nếu không đủ bằng chứng
   rgb_rim_constraints: true # Chỉ dùng vành tròn trên cùng khi nhiều góc RGB xác nhận; không ép mọi vật thành trụ
+auto_qc:
+  enabled: true
+  accept_iou: 0.90
+  drop_iou: 0.75
+  min_views: 6
+  max_gap_deg: 120
 training:
   image_size: 96
   batch_size: 16

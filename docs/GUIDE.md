@@ -2,6 +2,8 @@
 
 Các lệnh bên dưới chạy từ thư mục gốc dự án. Xem [bắt đầu nhanh](../README.md) và [cấu trúc thư mục](WORKSPACE.md).
 
+**Luồng cầm tay cập nhật 19/12/2026:** xem [D455 không nhãn tay](ZERO_LABEL.md) để chạy MaskNet đa nhiệm, BA nền, Auto-QC và đánh giá GT. Mặc định hiện không dùng GrabCut; depth trong vật không tham gia ràng buộc bề mặt (`allow_interior_depth: false`). Các mô tả/số đo GrabCut và depth đa góc bên dưới ghi nhận nhánh thí nghiệm cũ, có thể bật tường minh để đối chiếu. Mô hình thử tổng hợp chưa xác nhận tổng quát trên mọi vật thật.
+
 **Tình trạng dữ liệu ngày 14/12/2026:** các bản tải TransCG/ClearGrasp, dữ liệu đã nhập, checkpoint pilot học từ dữ liệu công khai và đầu ra thử nghiệm liên quan đã được xóa theo yêu cầu chủ dự án. Số liệu bên dưới là ghi chép lịch sử, không có nghĩa các tệp kết quả còn trên máy. Các lệnh tải/nhập dữ liệu chỉ mô tả phương pháp và không được tự thực hiện lại khi chưa có yêu cầu mới rõ ràng. Dữ liệu D455 tự thu, dữ liệu tự sinh và mô hình của các phiên riêng được giữ lại.
 
 Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3. Phần mềm xử lý nhiều hình dạng; độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
@@ -70,6 +72,8 @@ cd /home/anhbang/XLA_ML
 ```
 
 ## Quét với D455 hiện có
+
+Studio tự chọn cấu hình theo tốc độ USB thực tế mỗi lần kết nối: **USB 3.x → RGB-D 1280×720, 30 fps; USB 2.x → RGB-D 640×480, 15 fps**. Chỉ cần cắm dây và bấm **Kết nối / ngắt D455**, không đổi file cấu hình. Dây hoặc hub có thể khiến cổng USB 3 chỉ thương lượng được USB 2; chương trình dùng tốc độ camera báo về. Nếu cấu hình chính không được SDK hỗ trợ hoặc tốc độ USB không xác định, chương trình thử cấu hình thấp. Cấu hình được chọn hiện trong thông báo kết nối; nội tại, fps, tốc độ USB và nguồn chọn cấu hình được lưu trong `intrinsics.json` khi chụp. Tham số ở `camera.auto_usb_profile` và `camera.usb2_profile`; đặt `auto_usb_profile: false` để yêu cầu đúng `width/height/fps` khi làm thí nghiệm. Chế độ USB 2 có ít chi tiết ảnh hơn; muốn đổi dây/cổng sau khi đã thu ảnh, tạo phiên mới để không ghép các hệ tọa độ hoặc nội tại khác nhau.
 
 1. Đặt bán kính/chiều cao vùng quét đủ chứa **toàn bộ** vật hoặc nhóm vật. Chuẩn bị bàn đục phẳng và nền tĩnh có họa tiết: sách, hộp, giấy có chữ ở ngoài vùng vật. Không cần bảng marker. Nền ít texture hoặc nền cũng bằng kính không phù hợp với chế độ cầm tay.
 2. Chọn **D455 cầm tay · nền đục**, kết nối camera. Khi bàn còn trống, bấm **Chọn tâm trên bàn TRỐNG**, rồi bấm điểm sẽ đặt vật. RANSAC fit mặt bàn và đặt world frame theo mét. Không bấm tâm trên thân kính.
@@ -317,7 +321,7 @@ Các sai số tính trên hợp các mesh chuẩn của cảnh, bao gồm gá ma
 
 Nhãn nhà phát hành ghi `dataset_ground_truth`, không giả thành nhãn người dùng đã sửa. Bộ tạo dataset chặn official test/validation đưa vào train và chặn trùng object ID giữa các phần công khai. Scene 10 thuộc official train nhưng được giữ riêng cho validation của thí nghiệm nhỏ; scene 7 thuộc official test, không chọn checkpoint/ngưỡng bằng nó. Bộ con này không đại diện cho toàn bộ benchmark TransCG.
 
-Pose camera được suy từ các pose của **vật bất động** do nhà phát hành cung cấp, yêu cầu nhiều vật xác nhận cùng chuyển động; không đặt một quỹ đạo camera giả theo số thứ tự ảnh. Mesh `reference.ply` và `ground_truth_depth_m/` chỉ dùng chấm điểm, không phải đầu vào Transparent3DSDF. Dùng `--masks-dir <dataset>/labels` tường minh để kiểm tra **riêng hình học bằng GT mask**. Những góc GT bị cắt ở mép chỉ được chấp nhận khi có cờ calibrated partial-view; phần ngoài ảnh là chưa quan sát, không phải nền. Ảnh chụp thông thường vẫn bị báo thiếu góc khi vật chạm mép.
+Pose camera được suy từ các pose của **vật bất động** do nhà phát hành cung cấp, yêu cầu nhiều vật xác nhận cùng chuyển động; không đặt một quỹ đạo camera giả theo số thứ tự ảnh. Mesh `reference.ply` và `ground_truth_depth_m/` chỉ dùng chấm điểm, không phải đầu vào Transparent3DSDF. Dùng `--masks-dir <dataset>/labels` tường minh để kiểm tra **riêng hình học bằng GT mask**. Những view bị cắt ở mép chỉ được chấp nhận khi có nguồn calibrated và cờ partial-view tường minh, cho cả mask tự động lẫn mask chuẩn; phần ngoài ảnh là chưa quan sát, không phải nền. Ảnh chụp thông thường vẫn bị báo thiếu góc khi vật chạm mép.
 
 ```bash
 .venv/bin/python project.py reconstruct data/datasets/transcg_scene6_train --device cuda \

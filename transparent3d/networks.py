@@ -16,31 +16,66 @@ class ImageBlock(nn.Module):
 
 
 class Transparent3DMaskNet(nn.Module):
-    """Small encoder/decoder written for this project; emits foreground logits.
+    """Small encoder/decoder; legacy mask logits or mask/boundary/normal heads.
 
-    Five inputs: normalized RGB, Canny, and optional empty-background difference. There is no
+    Legacy: RGB, Canny, background difference. Multitask: seven explainable
+    RGB/gradient/homography/depth-anomaly channels. There is no
     model zoo, external backbone, pretrained state, or implicit download.
     """
     format_name = 'transparent3d-mask-v2'
 
-    def __init__(self):
+    def __init__(self, input_channels=5, multitask=False, context=False):
         super().__init__()
-        self.fine = ImageBlock(5, 16)
+        if input_channels not in (5,7):raise ValueError('MaskNet chỉ hỗ trợ schema 5 hoặc 7 kênh.')
+        self.input_channels=input_channels;self.multitask=bool(multitask)
+        self.format_name='transparent3d-mask-multitask-v1' if multitask else type(self).format_name
+        self.has_context=bool(context)
+        if context and (input_channels!=7 or not multitask):raise ValueError('Context MaskNet cần schema đa nhiệm 7 kênh.')
+        if context:self.format_name='transparent3d-mask-multitask-v2'
+        self.fine = ImageBlock(input_channels, 16)
         self.middle = ImageBlock(16, 32)
         self.coarse = ImageBlock(32, 64)
+        if context:
+            layers=[]
+            for dilation in (2,4,8):
+                layers.extend((nn.Conv2d(64,64,3,padding=dilation,dilation=dilation),nn.GroupNorm(8,64),nn.ReLU()))
+            self.context=nn.Sequential(*layers)
+            self.context_scale=nn.Parameter(torch.tensor(0.))
         self.decode_middle = ImageBlock(96, 32)
         self.decode_fine = ImageBlock(48, 16)
         self.head = nn.Conv2d(16, 1, 1)
+        if multitask:
+            self.boundary_head=nn.Conv2d(16,1,1)
+            self.normal_head=nn.Conv2d(16,3,1)
 
     def forward(self, image):
         first = self.fine(image)
         second = self.middle(F.avg_pool2d(first, 2))
         third = self.coarse(F.avg_pool2d(second, 2))
+        if self.has_context:third=third+self.context_scale*self.context(third)
         middle = self.decode_middle(torch.cat((F.interpolate(third, size=second.shape[-2:],
                                                               mode='bilinear', align_corners=False), second), 1))
         fine = self.decode_fine(torch.cat((F.interpolate(middle, size=first.shape[-2:],
                                                          mode='bilinear', align_corners=False), first), 1))
-        return self.head(fine)
+        mask=self.head(fine)
+        if not self.multitask:return mask
+        raw=self.normal_head(fine)
+        normal=F.normalize(raw,dim=1,eps=1e-8)
+        fallback=torch.zeros_like(raw);fallback[:,2]=1
+        normal=torch.where(raw.norm(dim=1,keepdim=True)>1e-8,normal,fallback)
+        return {'mask':mask,'boundary':self.boundary_head(fine),'normal':normal}
+
+
+def mask_model_from_state(state):
+    if state.get('pretrained_weights_used') is not False:
+        raise ValueError('Checkpoint phải ghi nguồn trọng số do dự án tự huấn luyện.')
+    fmt=state.get('format')
+    if fmt==Transparent3DMaskNet.format_name:model=Transparent3DMaskNet()
+    elif fmt=='transparent3d-mask-multitask-v1':model=Transparent3DMaskNet(7,True)
+    elif fmt=='transparent3d-mask-multitask-v2':model=Transparent3DMaskNet(7,True,context=True)
+    else:raise ValueError('Sai định dạng checkpoint Transparent3DMaskNet.')
+    model.load_state_dict(state['state_dict'],strict=True)
+    return model
 
 
 class Transparent3DSDF(nn.Module):

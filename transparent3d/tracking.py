@@ -53,8 +53,11 @@ class BackgroundTracker:
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
         self.keyframes = []; self.last_pose = None
 
-    def features(self, image, pose=None):
+    def features(self, image, pose=None, object_mask=None):
         mask = np.full(image.shape[:2], 255, np.uint8)
+        if object_mask is not None:
+            if object_mask.shape!=image.shape[:2]:raise ValueError('Mask loại ORB không khớp RGB.')
+            mask[cv2.dilate(np.uint8(object_mask>0),np.ones((25,25),np.uint8))>0]=0
         if pose is not None:
             excluded = workspace_roi(image.shape[:2], pose, self.K, self.radius*1.25, self.height*1.1)
             mask[cv2.dilate(excluded, np.ones((17,17),np.uint8)) > 0] = 0
@@ -62,8 +65,8 @@ class BackgroundTracker:
         pixels = np.array([k.pt for k in keys], np.float32).reshape(-1,2)
         return pixels, descriptors
 
-    def add_keyframe(self, image, depth, pose):
-        pixels, descriptors = self.features(image,pose)
+    def add_keyframe(self, image, depth, pose, object_mask=None):
+        pixels, descriptors = self.features(image,pose,object_mask)
         if descriptors is None: raise ValueError('Nền quá ít hoa văn; thêm vật đục/giấy có họa tiết quanh vùng quét.')
         xy = np.rint(pixels).astype(int); zimage = depth.astype(np.float32)*self.depth_scale
         z = zimage[xy[:,1],xy[:,0]]
@@ -80,9 +83,12 @@ class BackgroundTracker:
     def initialise(self, image, depth, pose):
         self.keyframes = []; self.add_keyframe(image,depth,pose); self.last_pose = pose.copy()
 
-    def track(self, image, depth):
+    def track(self, image, depth, object_mask=None):
         if not self.keyframes: raise ValueError('Chọn tâm trên bàn trống để khởi tạo hệ tọa độ trước.')
-        pixels, descriptors = self.features(image)
+        provider=getattr(self,'mask_provider',None)
+        if object_mask is None and provider is not None and self.last_pose is not None:
+            object_mask=provider(image,depth,self.last_pose)
+        pixels, descriptors = self.features(image,object_mask=object_mask)
         if descriptors is None: raise ValueError('Không tìm thấy đặc trưng nền.')
         candidates = []
         for index in list(dict.fromkeys([0,*range(max(1,len(self.keyframes)-4),len(self.keyframes))])):
@@ -99,6 +105,7 @@ class BackgroundTracker:
                 # Recheck current image exclusion with the recovered pose, not an old pose.
                 excluded = workspace_roi(image.shape[:2],pose,self.K,self.radius*1.25,self.height*1.1)
                 excluded = cv2.dilate(excluded,np.ones((17,17),np.uint8))
+                if object_mask is not None:excluded|=cv2.dilate(np.uint8(object_mask>0)*255,np.ones((25,25),np.uint8))
                 xy = np.rint(uv).astype(int); outside = excluded[xy[:,1],xy[:,0]] == 0
                 pose, report = solve_background_pose(world[outside],uv[outside],self.K,self.distortion,image.shape[:2])
                 candidates.append((index,pose,report))
@@ -120,6 +127,9 @@ class BackgroundTracker:
         chosen = next((v for v in compatible if v[0]==0),max(compatible,key=lambda v:v[2]['inliers']))
         index, pose, report = chosen
         report['anchor_candidate_rejected'] = anchor_rejected
+        report['predicted_mask_excluded']=object_mask is not None
+        report['object_mask_dilation_px']=12
+        report['low_background_overlap_warning']=report['background_hull_fraction']<.05
         recent = [v for v in compatible if v[0] != 0]
         if index == 0 and recent:
             other = max(recent,key=lambda v:v[2]['inliers'])
@@ -130,10 +140,15 @@ class BackgroundTracker:
         self.last_pose = pose.copy()
         translation, angle = pose_distance(pose,self.keyframes[-1].pose)
         if translation > .035 or angle > 10:
-            try: self.add_keyframe(image,depth,pose)
+            try: self.add_keyframe(image,depth,pose,object_mask)
             except ValueError: pass  # The current pose remains valid; no fabricated landmarks.
         report.update(method='ORB_background_RGBD_PnP', reference_keyframe=index, anchor_relocalized=index==0,
                       keyframes=len(self.keyframes), metric_accuracy_independently_verified=False)
+        report['tracking_warnings']=[]
+        if report['low_background_overlap_warning']:
+            report['tracking_warnings'].append('Ít overlap nền đục; di chuyển chậm và quay lại góc có nhiều họa tiết.')
+        if report.get('loop_consistency_ok') is False:
+            report['tracking_warnings'].append('Khép vòng không nhất quán; không lưu view này, cần kiểm tra drift nền.')
         return pose, report
 
 

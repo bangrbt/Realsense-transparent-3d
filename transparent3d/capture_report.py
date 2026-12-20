@@ -30,6 +30,8 @@ def audit_capture(directory,output,config,pose_file=None):
             'pose_source':record.get('pose_source'),'capture_controls':record.get('capture_controls',intr.get('capture_controls'))})
         poses.append(pose)
     quality=capture_quality(poses,float(volume['height_m']));plan=quality['capture_plan'];issues=[]
+    if quality.get('missing_cavity_high_views',True):
+        issues.append('Thiếu góc nhìn cao 60–85° phía trên mặt bàn để quan sát lòng vật; chưa xác nhận hốc trong hoặc độ dày.')
     if quality.get('max_azimuth_gap_deg',360)>45:
         issues.append(f"Thiếu vùng phương vị lớn nhất {quality.get('max_azimuth_gap_deg',360):.1f}°; thu thêm phía còn lại.")
     for elevation,count in zip(plan['elevation_levels_deg'],plan['ring_covered_cells']):

@@ -31,6 +31,7 @@ class AnnotationTests(unittest.TestCase):
     def setUp(self):
         self.temp=TemporaryDirectory();self.root=Path(self.temp.name)
         self.records=annotation_fixture(self.root);self.config=load_config()
+        self.config['segmentation']['automatic_checkpoint']=None # Exercise the legacy classical/cache contract.
     def tearDown(self): self.temp.cleanup()
 
     def test_batch_preserves_reviewed_labels_and_never_promotes_predictions_to_training_labels(self):
@@ -63,6 +64,7 @@ class AnnotationTests(unittest.TestCase):
         changed_roi=roi.copy();changed_roi[25,45]=0
         self.assertIsNone(cached_prediction(self.root,'0',session.context(rgb,changed_roi,bg)))
         other=load_config();other['segmentation']['canny_low']+=1
+        other['segmentation']['automatic_checkpoint']=None
         alternative=AnnotationSession(self.root,other)
         self.assertIsNone(cached_prediction(self.root,'0',alternative.context(rgb,roi,bg)))
         mask[0,0]=255;cv2.imwrite(str(self.root/metadata['path']),mask)

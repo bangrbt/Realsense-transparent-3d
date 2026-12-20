@@ -23,6 +23,10 @@ class View:
     sequence_index: int | None = None
     depth_m: np.ndarray | None = None
     valid_mask: np.ndarray | None = None  # Observed pixels; occluded regions can be unknown.
+    normal: np.ndarray | None = None
+    boundary: np.ndarray | None = None
+    feature_confidence: np.ndarray | None = None
+    geometry_holdout: bool | None = None  # Immutable split carried through QC/rejections.
 
 
 @dataclass
@@ -33,6 +37,7 @@ class Scene:
     height: float
     pose_refinement: dict = field(default_factory=dict)
     geometry_bounds: tuple | None = None  # Training-derived local center/half-extent, never CAD.
+    auto_qc: dict = field(default_factory=dict)
 
 
 def intrinsics_matrix(data):
@@ -63,11 +68,14 @@ def write_image(path, image):
     if not cv2.imwrite(str(path),image): raise OSError(f"Không lưu được ảnh: {path}")
 
 
-def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None, pose_file=None):
+def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None, pose_file=None,qc_report_only=False,mask_metadata=None):
     from transparent3d.annotations import cached_prediction, mask_context
     directory = Path(directory)
-    checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
+    if mask_metadata is not None and masks_dir is None:raise ValueError('Metadata mask cần thư mục mask cung cấp tường minh.')
+    if masks_dir is None:checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
     intrinsics = read_json(directory/'intrinsics.json')
+    if intrinsics.get('rgb_available') is False and masks_dir is None:
+        raise ValueError('Dữ liệu chỉ có mask chuẩn, không có RGB; không dùng làm đầu vào phân đoạn tự động.')
     K = intrinsics_matrix(intrinsics)
     records = read_json(pose_file or directory/'frames.json')
     if not isinstance(records, list):
@@ -86,6 +94,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     if min(radius, height) <= 0:
         raise ValueError('Kích thước vùng quét phải dương.')
     predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
+    from transparent3d.contour_support import ContourSupport
+    support=ContourSupport(directory,checkpoint,records,config.get('reconstruction',{}).get('holdout_stride',5))
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
     views = []; rejected = {}
     plane_reference=None;reference_checked=False
@@ -111,7 +121,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             raise ValueError(f'Thiếu ảnh RGB {name}')
         roi_path = directory/'roi'/f'{name}.png'
         roi = cv2.imread(str(roi_path), 0) if roi_path.is_file() else workspace_roi(image.shape[:2], pose, K, radius, height)
-        if pose_file is not None:roi=workspace_roi(image.shape[:2],pose,K,radius,height)
+        if pose_file is not None:
+            from transparent3d.mask_regions import corrected_search_roi
+            roi=corrected_search_roi(image.shape[:2],pose,K,radius,height,roi)
         if record.get('user_box_xywh'):
             x, y, w, h = map(int, record['user_box_xywh'])
             selected = np.zeros(image.shape[:2], np.uint8)
@@ -127,16 +139,23 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             if not reference_checked:
                 plane_reference=build_background(directory,K,intrinsics,records,config['segmentation']);reference_checked=True
             if plane_reference is not None:background,background_valid=plane_reference.project(image,pose,roi)
-        cached = None
+        cached = None;geometric=None
+        if predictor is not None and predictor.model.input_channels==7:
+            from transparent3d.zero_label import session_features
+            geometric,_=session_features(directory,record,records,holdout_stride=config.get('reconstruction',{}).get('holdout_stride',5),geometric_schema=predictor.geometric_schema)
         if masks_dir is None and not (name in labels and labels[name].get('source')=='manual'):
             cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest,background_valid,
-                selector.key if selector is not None else None))
+                selector.key if selector is not None else support.key,geometric))
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
             if not path.is_file():
                 raise ValueError(f'Thiếu mask cung cấp tường minh: {path}')
             mask = cv2.imread(str(path), 0)
             provenance = {'method': 'explicit_user_mask', 'path': str(path)}
+            if mask_metadata is not None:
+                provenance=dict(mask_metadata[name])
+                if mask is None or hashlib.sha256(mask.tobytes()).hexdigest()!=provenance.get('mask_sha256'):
+                    raise ValueError(f'Mask đã lưu không khớp metadata: {name}')
         elif name in labels and labels[name].get('source') == 'manual':
             mask = cv2.imread(str(directory/labels[name]['path']), 0)
             provenance = dict(labels[name], method='user_reviewed_manual_label')
@@ -146,7 +165,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             mask=selector.masks[name].copy();mask[roi==0]=0
             provenance=dict(selector.metadata[name],source='automatic_prediction',human_reviewed=False)
         elif predictor is not None:
-            mask, provenance = predictor.segment(image, roi, background)
+            mask, provenance = predictor.segment(image, roi, background,geometric)
+            mask, provenance = support.apply(name,mask,roi,provenance)
         elif background_valid is not None:
             from transparent3d.background import segment_reference
             mask,provenance=segment_reference(image,background,background_valid,roi,config['segmentation'])
@@ -162,6 +182,14 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if mask is None or mask.shape != image.shape[:2]:
             raise ValueError(f'Mask {name} không khớp ảnh RGB.')
         mask = np.uint8(mask > 0)
+        auxiliary={}
+        aux_path=provenance.get('auxiliary_path')
+        if aux_path:
+            path=directory/aux_path
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=provenance.get('auxiliary_sha256'):
+                raise ValueError(f'Bản đồ normal/boundary bị thiếu hoặc thay đổi: {name}')
+            with np.load(path,allow_pickle=False) as data:auxiliary={key:data[key].copy() for key in data.files}
+        elif predictor is not None and geometric is not None:auxiliary=dict(predictor.auxiliary)
         depth=None
         if config.get('reconstruction',{}).get('depth_weight',0)>0 and (directory/'depth_raw'/f'{name}.png').is_file():
             depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
@@ -174,19 +202,44 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             mask = cv2.remap(mask, mx, my, cv2.INTER_NEAREST)
             image = cv2.remap(image, mx, my, cv2.INTER_LINEAR)
             if depth is not None:depth=cv2.remap(depth,mx,my,cv2.INTER_NEAREST)
+            for key,array in auxiliary.items():
+                auxiliary[key]=(np.stack([cv2.remap(c,mx,my,cv2.INTER_LINEAR) for c in array]) if array.ndim==3 else cv2.remap(array,mx,my,cv2.INTER_LINEAR))
         if mask.sum() < config['segmentation'].get('min_area', 100):
             rejected[name] = 'Mask quá nhỏ; kiểm tra ảnh đặc trưng hoặc gán nhãn thủ công'; continue
         partial=any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1]))
         if partial:
-            if masks_dir is not None and record.get('allow_partial_silhouette') is True and pose_source=='calibrated':
+            if record.get('allow_partial_silhouette') is True and pose_source=='calibrated':
                 provenance['partial_image_silhouette']=True
             else:rejected[name] = 'Vật chạm mép ảnh'; continue
         provenance['mask_sha256'] = hashlib.sha256(mask.tobytes()).hexdigest()
-        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index),depth))
+        stride=int(config.get('reconstruction',{}).get('holdout_stride',5))
+        locked_split=record.get('geometry_holdout')
+        if locked_split is None and stride and len(records)>=10:
+            locked_split=record.get('sequence_index',sequence_index)%stride==stride-1
+        views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index),depth,
+                          normal=auxiliary.get('normal'),boundary=auxiliary.get('boundary'),feature_confidence=auxiliary.get('confidence'),
+                          geometry_holdout=locked_split))
     if artifacts:
         write_json(Path(artifacts)/'input_rejections.json', rejected)
     if len(views) < 3:
         reasons = '; '.join(sorted(set(rejected.values())))
         raise ValueError(f'Chỉ có {len(views)} view hợp lệ, cần ≥3 góc. {reasons}')
-    refinement=read_json(Path(pose_file).parent/'report.json') if pose_file and (Path(pose_file).parent/'report.json').is_file() else {}
-    return Scene(K, views, radius, height,refinement)
+    refinement_path=Path(pose_file) if pose_file else None
+    saved_refinement=directory/'processing/pose_refinement/refined_frames.json'
+    if refinement_path is None and saved_refinement.is_file() and saved_refinement.read_bytes()==(directory/'frames.json').read_bytes():
+        refinement_path=saved_refinement
+    refinement=read_json(refinement_path.parent/'report.json') if refinement_path and (refinement_path.parent/'report.json').is_file() else {}
+    scene=Scene(K, views, radius, height,refinement)
+    qc=config.get('auto_qc',{})
+    coarse=Path(qc['mesh']) if qc.get('mesh') else directory/'reconstruction/mesh.ply'
+    if qc.get('enabled',False) and coarse.is_file():
+        import open3d as o3d
+        from transparent3d.auto_qc import check_scene
+        qc=dict(qc,holdout_stride=config.get('reconstruction',{}).get('holdout_stride',5))
+        scene,report=check_scene(scene,o3d.io.read_triangle_mesh(str(coarse)),qc,
+            directory/'processing/auto_qc.json',mesh_path=coarse)
+        scene.auto_qc=report
+        if artifacts:write_json(Path(artifacts)/'auto_qc.json',report)
+        if not report['safe_to_optimize'] and not qc_report_only:
+            raise ValueError('Auto-QC đã loại góc kém nhưng độ phủ còn lại không an toàn. '+ ' '.join(report['warnings']))
+    return scene

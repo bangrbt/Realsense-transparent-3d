@@ -58,6 +58,7 @@ def parser():
     reconstruct = sub.add_parser('reconstruct', help='Tự học Transparent3DSDF từ RGB/mask và pose đã hiệu chuẩn')
     reconstruct.add_argument('scene', type=Path); reconstruct.add_argument('--out', type=Path, required=True)
     reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
+    reconstruct.add_argument('--qc-mesh',type=Path,help='Mesh coarse để Auto-QC trước tối ưu cuối')
     reconstruct.add_argument('--allow-estimated-poses', action='store_true', help='Thí nghiệm với pose ước lượng, không coi là hiệu chuẩn chuẩn')
     reconstruct.add_argument('--refine-background-poses', action='store_true', help='Hiệu chỉnh pose cầm tay từ RGB-D nền đục; lưu riêng pose gốc')
     demo = sub.add_parser('demo', help='Tự tạo ảnh, mask chuẩn và hai vật để kiểm tra toàn quy trình')
@@ -77,15 +78,22 @@ def parser():
     reference.add_argument('--reference', type=Path)
     reference.add_argument('--height-mm', type=float, help='Chiều cao thật theo mm; chỉ kiểm tra extent theo world z, không scale mesh')
     evaluate.add_argument('--out', type=Path, required=True)
+    evaluate.add_argument('--align',action='store_true',help='Căn cứng mặt bàn + ICP, giữ scale=1')
+    evaluate.add_argument('--thresholds-mm',type=float,nargs='+',default=[1,2,5])
+    evaluate.add_argument('--regions',type=Path);evaluate.add_argument('--table-planes',type=Path)
+    evaluate.add_argument('--session-report',type=Path,help='Bổ sung đánh giá vào report JSON đã chỉ định')
     for command in (doctor, studio, train, adapt, reconstruct, demo, export,benchmark,mask_eval,automatic):
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
         command.add_argument('--iterations', type=int); command.add_argument('--grid', type=int); command.add_argument('--image-size', type=int)
         command.add_argument('--holdout-stride', type=int)
+        command.add_argument('--allow-incomplete-coverage',action='store_true',help='Chỉ chạy chẩn đoán thiếu góc; không coi mesh là bề mặt đã được xác nhận.')
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
     for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic,capture_report):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
+    from transparent3d.zero_label_cli import register_commands
+    register_commands(sub,ROOT)
     return p
 
 
@@ -99,8 +107,12 @@ def main(argv=None):
         return subprocess.run([str(python), '-m', 'pip', 'install', '-r', str(ROOT/'requirements.txt')], check=False).returncode
     try:
         from transparent3d.config import load_config, FitConfig, select_device
-        from transparent3d.scene import write_json
+        from transparent3d.scene import write_json,read_json
         config = load_config(args.config)
+        from transparent3d.zero_label_cli import COMMANDS,run_command
+        if args.command in COMMANDS:
+            report=run_command(args,config)
+            print(json.dumps(report,indent=2,ensure_ascii=False));return 0
         device_name = getattr(args, 'device', None) or config['device']
         if args.command=='capture-report':
             from transparent3d.capture_report import audit_capture
@@ -220,6 +232,7 @@ def main(argv=None):
             if args.full_frame: options.update(crop_to_volume=False,focus_foreground=False)
             if args.no_envelope: options.update(alpha_start=1., alpha_end=1.)
             if args.no_eikonal: options['eikonal_weight'] = 0.
+            if args.allow_incomplete_coverage:options['allow_incomplete_coverage']=True
             config['reconstruction']=options.copy()  # Shared proposal uses exactly the same held-out split.
             select_device(device_name)
             if args.command == 'demo':
@@ -228,6 +241,7 @@ def main(argv=None):
                 masks = path/'ground_truth_masks' if args.gt_masks else None; checkpoint = None
             else:
                 path, masks, checkpoint = args.scene, args.masks_dir, args.mask_model
+                if args.qc_mesh:config.setdefault('auto_qc',{}).update(enabled=True,mesh=str(args.qc_mesh))
                 if args.allow_estimated_poses: config['allow_estimated_poses'] = True
                 if args.refine_background_poses:
                     if masks is not None:raise ValueError('Hiệu chỉnh pose cần nhãn của phiên; không kết hợp --masks-dir vì có thể lấy nhầm nền.')
@@ -259,10 +273,16 @@ def main(argv=None):
             print(args.out); return 0
         if args.command == 'evaluate':
             import open3d as o3d
-            from transparent3d.evaluation import surface_metrics,height_metrics
+            from transparent3d.evaluation import evaluate_geometry,height_metrics
             mesh=o3d.io.read_triangle_mesh(str(args.mesh))
             result = (height_metrics(mesh,args.height_mm) if args.height_mm is not None else
-                      surface_metrics(mesh,o3d.io.read_triangle_mesh(str(args.reference))))
+                      evaluate_geometry(mesh,o3d.io.read_triangle_mesh(str(args.reference)),align=args.align,
+                          thresholds_mm=args.thresholds_mm,regions=read_json(args.regions) if args.regions else None,
+                          table_planes=read_json(args.table_planes) if args.table_planes else None))
+            if args.session_report:
+                existing=read_json(args.session_report)
+                existing.setdefault('evaluation_history',[]).append(result)
+                write_json(args.session_report,existing)
             write_json(args.out, result); print(json.dumps(result, indent=2)); return 0
     except (ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
         print(str(exc), file=sys.stderr)

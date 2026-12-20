@@ -33,6 +33,11 @@ Studio giữ nguyên ba tab: **thu ảnh đa góc → phân đoạn và gán nh�
 |---|---|
 | Cấu trúc thư mục, vị trí kết quả và bảo trì | [WORKSPACE](docs/WORKSPACE.md) |
 | Pipeline xử lý ảnh và hình học camera | [RGB-D và hình học](docs/GUIDE.md#rgb-rgb-d-và-độ-chính-xác-hình-học) |
+| Luồng không nhãn tay, MaskNet đa nhiệm, BA, Auto-QC và GT | [D455 zero-label](docs/ZERO_LABEL.md) |
+| Test ảnh thật một chai/một cốc với mask chuẩn | [Kiểm tra một vật](docs/SINGLE_OBJECT_TEST.md) |
+| Test dữ liệu công khai đa góc, mask và tái tạo | [Kiểm tra đa góc](docs/PUBLIC_MULTIVIEW_TEST.md) |
+| Cải thiện MaskNet, tiền xử lý và đánh giá trước/sau | [Huấn luyện lại MaskNet](docs/MASKNET_REFINEMENT.md) |
+| Phân biệt kính/đồ đục, chia vật độc lập và chạy lại trong Studio | [MaskNet vật liệu](docs/MATERIAL_PIPELINE.md) |
 | Phân đoạn tự động, không cần nhãn tay | [Phân đoạn RGB-D](docs/GUIDE.md#tự-chọn-vật-và-đặt-viền-bằng-rgb-d) |
 | Mạng tự viết và huấn luyện từ đầu | [Mô hình riêng](docs/GUIDE.md#mô-hình-riêng-và-dữ-liệu-huấn-luyện) |
 | Tái tạo, xuất mesh và đánh giá | [Tái tạo và kiểm chứng](docs/GUIDE.md#tái-tạo-và-kiểm-chứng) |
@@ -67,6 +72,6 @@ Bộ kiểm thử gồm tracking, hình học camera, phân đoạn, gradient re
 
 Đã có pipeline phần mềm từ thu ảnh đến mô hình 3D và các lượt kiểm chứng tổng hợp/công khai. Pose D455 cầm tay vẫn là ước lượng; tích hợp UR3 chưa được xác nhận trên robot thật. Silhouette không quan sát đầy đủ lòng sâu, hốc khuất hoặc độ dày thành kính. IoU cao và mesh kín không chứng minh sai số mm; cần mẫu chuẩn độc lập. Điều kiện, số liệu và giới hạn từng phép thử được giữ trong hướng dẫn chi tiết và output cục bộ.
 
-Dữ liệu TransCG/ClearGrasp đã tải và đầu ra thử nghiệm liên quan đã được xóa theo yêu cầu ngày 14/12/2026. Hiện giữ dữ liệu D455 tự thu, dữ liệu tự sinh và mô hình của các phiên riêng. Phần tài liệu về dữ liệu công khai là lịch sử/phương pháp; các lệnh tải không tự chạy và chỉ thực hiện lại khi được yêu cầu rõ ràng.
+Dữ liệu TransCG/ClearGrasp của các lượt cũ đã được xóa theo yêu cầu. Lượt tải mới chỉ thực hiện khi chủ dự án yêu cầu rõ ràng, đặt ở thư mục mới và ghi nguồn; không tự khôi phục dữ liệu đã xóa. Dữ liệu D455 tự thu, nhãn xác nhận và dữ liệu tự sinh được bảo toàn.
 
 Git chỉ chứa mã nguồn, cấu hình, kiểm thử và hướng dẫn. Không đưa dữ liệu, báo cáo, checkpoint, môi trường hoặc output lên Git; không đẩy trực tiếp lên `main`.

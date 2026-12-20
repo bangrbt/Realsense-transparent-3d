@@ -1,0 +1,11 @@
+# Explicit CPU diagnostic profile; does not replace the full-resolution default.
+# Keep every source view and the immutable geometry holdout. Lower only compute.
+base_config: default.yaml
+device: cpu
+reconstruction:
+  grid_resolution: 24
+  fine_grid_resolution: 32
+  image_size: 96
+  fine_image_size: 128
+  iterations: 300
+  hull_initialization_steps: 100

@@ -10,9 +10,9 @@ from transparent3d.scene import read_json, write_json, write_image, intrinsics_m
 from transparent3d.segmentation import classical_segment, LearnedSegmenter, resolve_mask_checkpoint
 
 
-def mask_context(image, roi, background, options, model_digest=None,background_valid=None,selection_digest=None):
-    digest = hashlib.sha256(b'transparent3d-prediction-v4')
-    for array in (image, roi, background,background_valid):
+def mask_context(image, roi, background, options, model_digest=None,background_valid=None,selection_digest=None,geometric=None):
+    digest = hashlib.sha256(b'transparent3d-prediction-v5')
+    for array in (image, roi, background,background_valid,geometric):
         if array is None: digest.update(b'none'); continue
         digest.update(str((array.shape,str(array.dtype))).encode()); digest.update(array.tobytes())
     digest.update(json.dumps({'options':options if model_digest is None else {},'model':model_digest},sort_keys=True).encode())
@@ -26,6 +26,15 @@ def prediction_index(directory):
         data = read_json(index) if index.is_file() else {}
         return data if isinstance(data,dict) else {}
     except (OSError,ValueError): return {}
+
+
+def prediction_bundle_files(directory):
+    """Fingerprint prepared inference inputs and mask/aux files for a later fit."""
+    directory=Path(directory)
+    files=[directory/n for n in ('frames.json','intrinsics.json','workspace.json','predictions.json')]
+    for name in ('color','depth_raw','roi','predictions','contour_support'):
+        files.extend(p for p in (directory/name).rglob('*') if p.is_file())
+    return {str(path.relative_to(directory)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(files)}
 
 
 def cached_prediction(directory, name, context):
@@ -58,6 +67,8 @@ class AnnotationSession:
         checkpoint=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
         self.records = read_json(pose_file or self.directory/'frames.json')
         self.intrinsics = read_json(self.directory/'intrinsics.json'); self.K = intrinsics_matrix(self.intrinsics)
+        if self.intrinsics.get('rgb_available') is False:
+            raise ValueError('Phiên chỉ có mask chuẩn, không có RGB thật. Chỉ dùng kiểm tra hình học với masks-dir tường minh, không chấm phân đoạn tự động.')
         self.volume = read_json(self.directory/'workspace.json') if (self.directory/'workspace.json').is_file() else config['workspace']
         self.checkpoint = str(checkpoint) if checkpoint else None
         self.model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
@@ -68,6 +79,9 @@ class AnnotationSession:
         names = [r['stem'] for r in self.records]
         if len(names)!=len(set(names)) or any(Path(n).name!=n or n in ('.','..') for n in names):
             raise ValueError('Tên view không hợp lệ hoặc bị trùng.')
+        from transparent3d.contour_support import ContourSupport
+        self.support=ContourSupport(self.directory,self.checkpoint,self.records,
+                                    config.get('reconstruction',{}).get('holdout_stride',5))
 
     def automatic_selection(self):
         if self.checkpoint:return None
@@ -90,7 +104,9 @@ class AnnotationSession:
         roi = cv2.imread(str(path),0) if path.is_file() else workspace_roi(image.shape[:2],np.asarray(record['T_cam_from_world']),
                 self.K,float(self.volume['radius_m']),float(self.volume['height_m']))
         if self.refined_poses:
-            roi=workspace_roi(image.shape[:2],np.asarray(record['T_cam_from_world']),self.K,float(self.volume['radius_m']),float(self.volume['height_m']))
+            from transparent3d.mask_regions import corrected_search_roi
+            roi=corrected_search_roi(image.shape[:2],np.asarray(record['T_cam_from_world']),self.K,
+                float(self.volume['radius_m']),float(self.volume['height_m']),roi)
         if roi is None or roi.shape!=image.shape[:2]: raise ValueError(f'ROI không khớp RGB {name}.')
         if record.get('user_box_xywh'):
             x,y,w,h = map(int,record['user_box_xywh']); selected = np.zeros_like(roi)
@@ -112,16 +128,25 @@ class AnnotationSession:
 
     def context(self,image,roi,background):
         return mask_context(image,roi,background,self.config['segmentation'],self.model_digest,self.background_valid,
-                            self.selector.key if self.selector is not None else None)
+                            self.selector.key if self.selector is not None else self.support.key)
 
     def predict(self,record,force=False):
         name = record['stem']; image,roi,background = self.inputs(record)
-        context = self.context(image,roi,background)
+        geometric=None;maps={}
+        if self.checkpoint:
+            if self.predictor is None:self.predictor=LearnedSegmenter(self.checkpoint,self.device)
+            if self.predictor.model.input_channels==7:
+                from transparent3d.zero_label import session_features
+                geometric,maps=session_features(self.directory,record,self.records,
+                    holdout_stride=self.config.get('reconstruction',{}).get('holdout_stride',5),geometric_schema=self.predictor.geometric_schema)
+        context = mask_context(image,roi,background,self.config['segmentation'],self.model_digest,
+            self.background_valid,self.selector.key if self.selector is not None else self.support.key,geometric)
         cached = None if force else cached_prediction(self.directory,name,context)
         if cached is not None: return cached
         if self.checkpoint:
             if self.predictor is None: self.predictor = LearnedSegmenter(self.checkpoint,self.device)
-            mask,provenance = self.predictor.segment(image,roi,background)
+            mask,provenance = self.predictor.segment(image,roi,background,geometric)
+            mask,provenance = self.support.apply(name,mask,roi,provenance)
         elif self.selector is not None:
             if name not in self.selector.masks:raise ValueError('Không dùng pose bị loại để phân đoạn đa góc.')
             mask=self.selector.masks[name].copy();mask[roi==0]=0
@@ -152,6 +177,12 @@ class AnnotationSession:
                         context_sha256=context,mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest(),
                         image_sha256=hashlib.sha256(image.tobytes()).hexdigest(),
                         foreground_pixels=area,roi_boundary_contact=boundary_contact,needs_review_reasons=issues)
+        if self.predictor is not None and self.predictor.auxiliary:
+            folder=self.directory/'predictions/auxiliary';folder.mkdir(parents=True,exist_ok=True)
+            path=folder/f'{name}.npz';np.savez_compressed(path,**self.predictor.auxiliary,
+                confidence=maps.get('confidence',np.zeros(mask.shape,np.float32)))
+            metadata['auxiliary_path']=str(path.relative_to(self.directory))
+            metadata['auxiliary_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
         for path,array in ((self.directory/metadata['path'],mask),(self.directory/metadata['overlay_path'],overlay)):
             pending = path.with_name(path.stem+'.pending.png'); write_image(pending,array); pending.replace(path)
         predictions = prediction_index(self.directory)

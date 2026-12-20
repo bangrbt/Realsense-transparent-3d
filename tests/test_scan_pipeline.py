@@ -85,7 +85,8 @@ class ScanPipelineTests(unittest.TestCase):
         for view in scene.views:view.pose_source='rgbd_background_estimated'
         scene.pose_refinement={'accepted':True,'support_plane_constraints':True}
         cfg=FitConfig(grid_resolution=8,image_size=40,iterations=15,hidden_width=64,workspace_bounds=True,
-            auto_bounds=True,hull_initialization_steps=20,depth_weight=.05,optimise_estimated_poses=True)
+            auto_bounds=True,hull_initialization_steps=20,depth_weight=.05,optimise_estimated_poses=True,
+            allow_interior_depth=True) # Explicit legacy experiment; production default rejects glass depth.
         with TemporaryDirectory() as folder:
             mesh,report=reconstruct(scene,cfg,'cpu',folder)
             self.assertTrue(mesh.has_triangles());self.assertTrue(report['initialization']['accepted'])
@@ -122,7 +123,7 @@ class ScanPipelineTests(unittest.TestCase):
 
     def test_depth_agreement_uses_only_training_views_and_has_geometry_gradients(self):
         scene=depth_scene();train=[i for i in range(12) if i not in [4,9]]
-        evidence=reliable_depth(scene,train,max_points=128)
+        evidence=reliable_depth(scene,train,max_points=128,allow_interior_depth=True)
         self.assertGreater(len(evidence.view_ids),32)
         self.assertFalse({4,9}&set(evidence.view_ids))
         world=evidence.world_points(scene).detach().requires_grad_(True)

@@ -6,9 +6,9 @@ class ColorControlLock:
     """Lock measured exposure/WB after warm-up; restore the previous controls."""
     def __init__(self,sensor,options):
         self.sensor=sensor;self.options=options;self.saved={}
-        for name in ['enable_auto_exposure','exposure','enable_auto_white_balance','white_balance']:
-            option=getattr(options,name)
-            if sensor.supports(option) and not sensor.is_option_read_only(option):
+        for name in ['enable_auto_exposure','exposure','gain','enable_auto_white_balance','white_balance']:
+            option=getattr(options,name,None)
+            if option is not None and sensor.supports(option) and not sensor.is_option_read_only(option):
                 self.saved[name]=float(sensor.get_option(option))
 
     def warmup(self):
@@ -17,6 +17,9 @@ class ColorControlLock:
 
     def lock(self):
         report={}
+        # RealSense RGB auto-exposure also controls gain; snapshot both before
+        # disabling it. There is no assumed separate auto-gain SDK option.
+        gain=float(self.sensor.get_option(self.options.gain)) if 'gain' in self.saved else None
         for automatic,value,key in [('enable_auto_exposure','exposure','color_exposure_sdk_value'),
                                      ('enable_auto_white_balance','white_balance','white_balance_kelvin')]:
             locked=automatic in self.saved and value in self.saved
@@ -25,6 +28,10 @@ class ColorControlLock:
                 self.sensor.set_option(getattr(self.options,automatic),0.)
                 self.sensor.set_option(getattr(self.options,value),measured);report[key]=measured
             report[value+'_locked']=locked
+        report['gain_locked']=gain is not None and 'enable_auto_exposure' in self.saved
+        if report['gain_locked']:
+            self.sensor.set_option(self.options.gain,gain)
+            report['color_gain_sdk_value']=gain
         report['exposure_unit']='native SDK control units; not assumed to be microseconds'
         return report
 
@@ -34,6 +41,8 @@ class ColorControlLock:
                 if value in self.saved:
                     if automatic in self.saved:self.sensor.set_option(getattr(self.options,automatic),0.)
                     self.sensor.set_option(getattr(self.options,value),self.saved[value])
+                if value=='exposure' and 'gain' in self.saved:
+                    self.sensor.set_option(self.options.gain,self.saved['gain'])
                 if automatic in self.saved:self.sensor.set_option(getattr(self.options,automatic),self.saved[automatic])
             except RuntimeError:pass  # Device may already be disconnected.
 
@@ -48,6 +57,36 @@ def devices():
     return result
 
 
+def select_stream_config(rs, pipeline, device, options):
+    """Choose matching RGB/depth streams using the negotiated USB link."""
+    requested = {key: int(options[key]) for key in ('width', 'height', 'fps')}
+    automatic = options.get('auto_usb_profile', True)
+    usb2 = dict(width=640, height=480, fps=15)
+    usb2.update(options.get('usb2_profile', {}))
+    usb2 = {key: int(usb2[key]) for key in requested}
+    try:
+        usb_major = int(device.get('usb', '').split('.')[0])
+    except (ValueError, AttributeError):
+        usb_major = None
+    candidates = [('configured', requested)]
+    if automatic:
+        if usb_major in (1, 2):
+            candidates = [('usb2', usb2)]
+        elif usb2 != requested:
+            candidates.append(('compatible_fallback', usb2))
+    wrapper = rs.pipeline_wrapper(pipeline)
+    for source, selected in candidates:
+        config = rs.config(); config.enable_device(device['serial'])
+        width, height, fps = (selected[key] for key in ('width', 'height', 'fps'))
+        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+        config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        if config.can_resolve(wrapper):
+            return config, dict(source=source, requested=requested, selected=selected)
+    attempted = ', '.join(f"{p['width']}×{p['height']} @ {p['fps']} fps" for _, p in candidates)
+    raise RuntimeError(f"D455 USB {device.get('usb') or 'không rõ'} không hỗ trợ cặp RGB-D: {attempted}. "
+                       'Kiểm tra dây/cổng USB hoặc cấu hình camera.')
+
+
 class RealSenseCamera:
     def __init__(self, options):
         self.options = options; self.pipeline = None; self.intrinsics = None
@@ -58,20 +97,21 @@ class RealSenseCamera:
         import pyrealsense2 as rs
         choices = devices()
         if not choices:
-            raise RuntimeError('Không thấy RealSense. Kiểm tra USB 3 và quyền truy cập camera.')
+            raise RuntimeError('Không thấy RealSense. Kiểm tra dây/cổng USB và quyền truy cập camera.')
         preferred = next((d for d in choices if '455' in d['name']), choices[0])
-        pipeline = rs.pipeline(); config = rs.config(); config.enable_device(preferred['serial'])
-        width, height, fps = self.options['width'], self.options['height'], self.options['fps']
-        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-        config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        pipeline = rs.pipeline()
+        config, selection = select_stream_config(rs, pipeline, preferred, self.options)
         try:
             profile = pipeline.start(config)
             sensor = profile.get_device().first_depth_sensor()
-            intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+            color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+            intrinsics = color_profile.get_intrinsics()
             self.intrinsics = dict(width=intrinsics.width, height=intrinsics.height,
                                    fx=intrinsics.fx, fy=intrinsics.fy, cx=intrinsics.ppx, cy=intrinsics.ppy,
                                    coeffs=list(intrinsics.coeffs), distortion_model=str(intrinsics.model).split('.')[-1],
-                                   depth_scale=sensor.get_depth_scale(), **preferred)
+                                   depth_scale=sensor.get_depth_scale(), fps=color_profile.fps(),
+                                   depth_alignment='color', coordinate_units='meters',
+                                   stream_selection=selection, **preferred)
             self.align = rs.align(rs.stream.color); self.pipeline = pipeline
             if self.options.get('spatial_depth_filter',True):
                 spatial=rs.spatial_filter()

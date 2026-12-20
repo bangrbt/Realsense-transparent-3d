@@ -37,6 +37,8 @@ class FitConfig:
     contour_weight: float = 0.
     seed: int = 17
     holdout_stride: int = 5
+    max_azimuth_gap_deg: float = 120.
+    allow_incomplete_coverage: bool = False
     crop_to_volume: bool = True
     focus_foreground: bool = False
     normalize_mask_loss: bool = False
@@ -57,8 +59,17 @@ class FitConfig:
     rgb_rim_constraints: bool = False
     learning_rate_end_ratio: float = 1.
     gradient_clip_norm: float = 0.
+    allow_interior_depth: bool = False
+    edt_weight: float = 0.
+    predicted_normal_weight: float = 0.
+    refractive_weight: float = 0.
+    narrow_band_export_resolution: int = 0
+    narrow_band_epsilon: float = .12
+    refine_calibrated_contours: bool = False
 
     def validate(self):
+        if not isinstance(self.refine_calibrated_contours, bool):
+            raise ValueError('refine_calibrated_contours phải là true hoặc false.')
         if not 6 <= self.grid_resolution <= 96 or not 1 <= self.iterations <= 20000:
             raise ValueError('Lưới cần 6–96 ô mỗi chiều, iterations 1–20000.')
         if not 32 <= self.image_size <= 1024 or self.batch_views < 1:
@@ -69,6 +80,7 @@ class FitConfig:
             raise ValueError('Envelope và trọng số loss không hợp lệ.')
         if self.holdout_stride != 0 and self.holdout_stride < 3:
             raise ValueError("holdout_stride cần 0 (tắt) hoặc ≥3.")
+        if not 30<=self.max_azimuth_gap_deg<=180:raise ValueError('max_azimuth_gap_deg cần thuộc [30,180].')
         if self.fine_grid_resolution and not self.grid_resolution<=self.fine_grid_resolution<=96:
             raise ValueError('Lưới tinh phải từ lưới thô đến 96; mức 96 cần kiểm tra VRAM.')
         if self.fine_image_size and not self.image_size<=self.fine_image_size<=1024:
@@ -80,6 +92,11 @@ class FitConfig:
         if not 0<=self.hull_initialization_steps<=3000:raise ValueError('Số bước khởi tạo hình học phải từ 0 đến 3000.')
         if not 0<self.learning_rate_end_ratio<=1 or self.gradient_clip_norm<0:
             raise ValueError('Tỷ lệ learning rate cuối cần (0,1], giới hạn gradient không âm.')
+        if min(self.edt_weight,self.predicted_normal_weight,self.refractive_weight)<0:
+            raise ValueError('Trọng số EDT/normal/refraction phải không âm.')
+        if self.narrow_band_export_resolution and not self.grid_resolution<=self.narrow_band_export_resolution<=96:
+            raise ValueError('Narrow-band export cần độ phân giải từ lưới coarse đến 96.')
+        if not 0<self.narrow_band_epsilon<1:raise ValueError('Narrow-band epsilon cần thuộc (0,1).')
         return self
 
     @classmethod

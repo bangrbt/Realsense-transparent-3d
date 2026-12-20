@@ -41,14 +41,14 @@ class AutomaticRGBDTests(unittest.TestCase):
         image=np.full((180,240,3),100,np.uint8);truth=np.zeros((180,240),np.uint8)
         cv2.circle(truth,(65,90),35,255,-1);cv2.circle(truth,(65,90),16,0,-1);truth[55:130,150:195]=255
         image[truth>0]=[180,200,230];proposal=cv2.dilate(truth,np.ones((5,5),np.uint8))
-        mask,report=refine_rgb(image,proposal,np.full(truth.shape,255,np.uint8))
+        mask,report=refine_rgb(image,proposal,np.full(truth.shape,255,np.uint8),{'rgb_refinement':'grabcut'})
         self.assertTrue(report['accepted']);self.assertEqual(mask[90,65],0)
         self.assertEqual(cv2.connectedComponents(mask)[0]-1,2)
         self.assertGreater(np.count_nonzero((mask>0)&(truth>0))/np.count_nonzero((mask>0)|(truth>0)),.95)
 
     def source(self,root):
         path=create_case(root,shape_bank()['multiple'],views=12,depth_mode='surface')
-        cfg=load_config();cfg['segmentation'].update(automatic_rgbd=True,selection_resolution=40,use_scene_model=False)
+        cfg=load_config();cfg['segmentation'].update(automatic_rgbd=True,selection_resolution=40,use_scene_model=False,rgb_refinement='grabcut',automatic_checkpoint=None)
         intr=read_json(path/'intrinsics.json');records=read_json(path/'frames.json')
         return path,cfg,intr,records
 

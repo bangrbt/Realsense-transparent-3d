@@ -28,7 +28,12 @@ class DepthConstraints:
         return output
 
 
-def reliable_depth(scene,training,max_points=4096,cancelled=None):
+def reliable_depth(scene,training,max_points=4096,cancelled=None,allow_interior_depth=False):
+    if not allow_interior_depth:
+        return DepthConstraints(np.empty((0,3),np.float32),np.empty(0,int),
+            {'status':'disabled_inside_transparent_mask','accepted_points':0,
+             'interior_depth_used':False,'free_space_carving_used':False,
+             'note':'Depth anomalies are segmentation inputs only. Opaque background anchors pose/table/scale.'})
     K=scene.K;pool=[];sources=[];candidates=0
     prepared={i:filter_depth(scene.views[i].depth_m).depth_m for i in training if scene.views[i].depth_m is not None}
     for i,z in prepared.items():

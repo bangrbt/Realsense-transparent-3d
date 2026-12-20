@@ -99,27 +99,29 @@ class MeshCanvas(QWidget):
     """Project's own shaded orthographic view; metric camera fitting is separate."""
     def __init__(self):
         super().__init__(); self.vertices = None; self.faces = None; self.angle = .6; self.anchor = None
+        self.preview=None;self.preview_key=None;self.preview_image=None
         self.setMinimumSize(360, 280)
 
     def set_mesh(self, mesh):
-        self.vertices = np.asarray(mesh.vertices).copy(); self.faces = np.asarray(mesh.triangles).copy(); self.update()
+        from transparent3d.mesh_preview import OrthographicPreview
+        vertices=np.asarray(mesh.vertices).copy();faces=np.asarray(mesh.triangles).copy()
+        self.preview=OrthographicPreview(vertices,faces)
+        self.vertices=vertices;self.faces=faces;self.preview_key=None;self.preview_image=None;self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self); painter.fillRect(self.rect(), QColor('#17202c'))
         if self.vertices is None: return
-        vertices = self.vertices-(self.vertices.min(0)+self.vertices.max(0))/2
-        c, s = np.cos(self.angle), np.sin(self.angle)
-        rotation = np.array([[c, -s, 0], [.35*s, .35*c, -.94], [.94*s, .94*c, .35]])
-        rotated = vertices@rotation.T
-        scale = .8*min(self.width(), self.height())/max(np.ptp(rotated[:, 0]), np.ptp(rotated[:, 1]), 1e-6)
-        pixels = rotated[:, :2]*scale+[self.width()/2, self.height()/2]
-        triangles = rotated[self.faces]
-        normals = np.cross(triangles[:, 1]-triangles[:, 0], triangles[:, 2]-triangles[:, 0])
-        brightness = .3+.7*np.abs(normals[:, 2])/np.maximum(np.linalg.norm(normals, axis=1), 1e-12)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for i in np.argsort(triangles[:, :, 2].mean(1)):
-            painter.setBrush(QColor(*map(int, np.array([90, 190, 225])*brightness[i])))
-            painter.drawPolygon(QPolygonF([QPointF(*point) for point in pixels[self.faces[i]]]))
+        if self.preview is None:return
+        # Bound the display raster only. All original mesh faces participate in
+        # visibility; the source geometry and exported mesh stay unchanged.
+        factor=min(1.,1000/max(self.width(),self.height()))
+        width=max(1,round(self.width()*factor));height=max(1,round(self.height()*factor))
+        key=(width,height,self.angle)
+        if self.preview_key!=key:
+            array=self.preview.render(width,height,self.angle)
+            self.preview_image=QImage(array.data,width,height,array.strides[0],QImage.Format.Format_RGB888).copy()
+            self.preview_key=key
+        painter.drawImage(self.rect(),self.preview_image)
 
     def mousePressEvent(self, event): self.anchor = event.position().x()
     def mouseMoveEvent(self, event):
@@ -157,6 +159,15 @@ class SegmentationThread(QThread):
                 _,metadata=session.predict(record,force=True);self.viewReady.emit(self.selected_name)
                 report={'predicted':1,'reviewed_preserved':0,'needs_review':int(bool(metadata['needs_review_reasons'])),
                         'failed':{},'cancelled':False}
+            if self.config['segmentation'].get('export_geometric_features',False):
+                from transparent3d.zero_label import export_features
+                export_features(self.directory,self.directory/'processing/geometric_features',pose_file)
+            if self.config.get('auto_qc',{}).get('enabled',False) and (self.directory/'reconstruction/mesh.ply').is_file():
+                self.status.emit(99,'Đã lưu mask · đang đối chiếu với mesh lần trước...')
+                inspected=load_scene(self.directory,self.config,checkpoint=self.checkpoint,device=self.device,pose_file=pose_file,qc_report_only=True)
+                report['auto_qc']=inspected.auto_qc
+                if not inspected.auto_qc.get('safe_to_optimize',True):
+                    report['warnings']=['Mask đã lưu; mesh lần trước chưa qua kiểm tra với mask hiện tại.']+inspected.auto_qc.get('warnings',[])
             self.completed.emit(report)
         except torch.cuda.OutOfMemoryError:
             self.failed.emit('Không đủ VRAM CUDA. Lưu và đóng tác vụ GPU khác rồi chạy lại; ảnh/depth gốc vẫn được giữ.')
@@ -284,6 +295,8 @@ class Studio(QMainWindow):
         training_row.addWidget(self.scene_model)
         self.learn_button=QPushButton('Học từ nhãn đã sửa');self.learn_button.clicked.connect(self.train_from_labels)
         training_row.addWidget(self.learn_button)
+        self.manual_debug=QCheckBox('Sửa tay / debug');self.manual_debug.setChecked(False)
+        training_row.addWidget(self.manual_debug)
         tools = QHBoxLayout(); right.addLayout(tools)
         self.edit_buttons = []
         for title, mode in [('Xem', 'view'), ('Tô vật', 'fg'), ('Xóa nền', 'bg')]:
@@ -291,6 +304,9 @@ class Studio(QMainWindow):
             self.edit_buttons.append(button)
         self.segment_button = QPushButton('Phân đoạn ảnh này'); self.segment_button.clicked.connect(self.segment_selected); tools.addWidget(self.segment_button)
         self.save_button = QPushButton('Lưu nhãn đã kiểm tra'); self.save_button.clicked.connect(self.save_label); tools.addWidget(self.save_button)
+        self.debug_map=QComboBox();self.debug_map.addItems(['RGB / mask','homography_residual','signed_plane_diff','hole_flag','confidence'])
+        tools.addWidget(self.debug_map);self.debug_map.currentIndexChanged.connect(lambda:self.select_view(self.label_name) if self.label_name else None)
+        self.manual_debug.toggled.connect(self.toggle_manual_debug);self.toggle_manual_debug(False)
         self.annotation.edited.connect(lambda: setattr(self, 'label_edited', True))
         self.tabs.addTab(tab, '2 · Phân đoạn và gán nhãn')
         self.mesh_view = MeshCanvas(); self.tabs.addTab(self.mesh_view, '3 · Mô hình 3D tự học')
@@ -333,9 +349,16 @@ class Studio(QMainWindow):
 
     def annotation_config(self):
         config = copy.deepcopy(self.config)
+        config['allow_estimated_poses']=self.pose_mode.currentIndex()==0
         config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
         config['segmentation']['use_scene_model']=self.scene_model.isChecked()
+        config['segmentation']['export_geometric_features']=self.manual_debug.isChecked()
         return config
+
+    def toggle_manual_debug(self,enabled):
+        for widget in [*self.edit_buttons,self.save_button,self.learn_button,self.scene_model,self.debug_map]:widget.setVisible(enabled)
+        if not enabled:
+            self.annotation.mode='view';self.debug_map.setCurrentIndex(0)
 
     def connect_camera(self):
         if self.processing(): self.message('Chờ xử lý hoàn tất hoặc bấm Dừng xử lý.'); return
@@ -347,7 +370,10 @@ class Studio(QMainWindow):
                 raise ValueError("Phiên cầm tay đã dừng: tạo phiên mới để khởi tạo tracking, không ghép hai world frame.")
             self.frame = None; self.pose = None; self.tracker = None
             self.camera = RealSenseCamera(self.config['camera']); self.intrinsics = self.camera.start()
-            self.timer.start(100); self.message('Đã kết nối. Dọn bàn trống và chọn tâm đặt vật; sau đó giữ vật cố định, di chuyển camera.')
+            self.timer.start(100)
+            camera_mode = (f"USB {self.intrinsics.get('usb') or '?'} · "
+                           f"{self.intrinsics['width']}×{self.intrinsics['height']} · {self.intrinsics['fps']} fps")
+            self.message(f'Đã kết nối · {camera_mode}. Dọn bàn trống và chọn tâm đặt vật; sau đó giữ vật cố định, di chuyển camera.')
         except Exception as exc:
             self.camera = None; self.message(str(exc))
 
@@ -376,9 +402,16 @@ class Studio(QMainWindow):
             K = intrinsics_matrix(self.intrinsics); distortion = self.intrinsics.get('coeffs',[0.]*5)
             tracking_depth=self.frame.get('depth_filtered',self.frame['depth'])
             pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion)
+            normal=pose[:3,2]
+            report['table_plane_camera']={'normal':normal.tolist(),'d_m':float(-normal@pose[:3,3]),
+                                           'equation':'n.T @ X_camera + d_m = 0'}
             report['input_depth_processing']=copy.deepcopy(self.frame.get('depth_filter_metadata',{'method':'raw'}))
             tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
             tracker.initialise(self.frame['color'],tracking_depth,pose)
+            if self.config.get('pose_refinement',{}).get('masknet_exclusion',True):
+                from transparent3d.zero_label import live_mask_provider
+                live_config=self.annotation_config();live_config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
+                tracker.mask_provider=live_mask_provider(Path(self.path.text()),live_config,self.intrinsics,self.checkpoint.text() or None,self.device.currentText())
             self.tracker = tracker; self.pose = pose; self.pose_report = report
             self.origin_evidence = {'color':self.frame['color'].copy(), 'depth':self.frame['depth'].copy(),
                                     'T_cam_from_world':pose.tolist(), 'report':report}
@@ -416,6 +449,8 @@ class Studio(QMainWindow):
                         [np.asarray(r['T_cam_from_world']) for r in self.records],self.height.value()/100,scan_roi)
                     if ready:self.capture(automatic=True)
                     else:self.statusBar().showMessage(f'Tự quét · {len(self.records)} view · {reason} · A: tạm dừng')
+            if self.pose_mode.currentIndex()==0 and self.pose_report.get('tracking_warnings'):
+                self.statusBar().showMessage(' · '.join(self.pose_report['tracking_warnings']))
         except Exception as exc:
             self.capture_policy.last=None;self.capture_policy.stable=0;self.capture_policy.stable_since=None
             self.pose = None; self.pose_report = {}
@@ -564,8 +599,20 @@ class Studio(QMainWindow):
             if self.camera: self.timer.stop(); self.camera.stop(); self.camera = None
             self.frame = None; self.path.setText(path); self.records = records; self.intrinsics = intrinsics
             self.session_directory = Path(path).resolve(); self.path.setReadOnly(True)
+            scene_model_path=Path(path)/'segmentation_model.json'
+            scene_model_note=''
+            if scene_model_path.is_file() and not self.checkpoint.text():
+                manifest=read_json(scene_model_path)
+                if manifest.get('default_for_session') is True:
+                    # A derived session can explicitly record its own selected model.
+                    # Validate its format and SHA before applying that preference.
+                    from transparent3d.segmentation import resolve_mask_checkpoint
+                    resolve_mask_checkpoint(path,None,dict(self.config['segmentation'],use_scene_model=True))
+                    self.scene_model.setChecked(True)
+                    scene_model_note=' Đang dùng mạng riêng đã học vật của phiên này; không phải test vật mới.'
             self.pose_mode.blockSignals(True)
-            self.pose_mode.setCurrentIndex(0 if any(r.get('pose_source') == 'rgbd_background_estimated' for r in records) else 1)
+            handheld_sources={'rgbd_background_estimated','rgbd_background_pose_graph_estimated','silhouette_joint_estimated'}
+            self.pose_mode.setCurrentIndex(0 if any(r.get('pose_source') in handheld_sources for r in records) else 1)
             self.pose_mode.blockSignals(False)
             robot = self.pose_mode.currentIndex() == 1
             self.robot_calibration.setVisible(robot); self.robot_packet.setVisible(robot); self.origin_button.setEnabled(not robot)
@@ -592,7 +639,14 @@ class Studio(QMainWindow):
                 if mesh.has_triangles() and np.isfinite(np.asarray(mesh.vertices)).all():
                     self.mesh_view.set_mesh(mesh);has_result=True
             result_text=' Tab 3 hiển thị kết quả lần chạy trước; tái tạo lại nếu đã sửa nhãn.' if has_result else ''
-            self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu.'+result_text)
+            report_path=Path(path)/'reconstruction/report.json'
+            if has_result and report_path.is_file():
+                saved_report=read_json(report_path);quality=saved_report.get('quality',{})
+                if saved_report.get('iterations') is not None:
+                    result_text+=f" Mesh đang xem được lưu từ lượt {saved_report['iterations']} bước."
+                if quality.get('status')=='needs_review':
+                    result_text+=' Cần kiểm tra: '+' '.join(quality.get('reasons',[]))
+            self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu.'+scene_model_note+result_text)
         except Exception as exc: self.message(str(exc))
 
     def clear_scene_checkpoint(self):
@@ -606,6 +660,7 @@ class Studio(QMainWindow):
         directory = Path(self.path.text())
         labels = read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
         predictions = prediction_index(directory)
+        qc_path=directory/'processing/auto_qc.json';qc=read_json(qc_path).get('views',{}) if qc_path.is_file() else {}
         light = self.frames.palette().color(QPalette.ColorRole.Base).lightness()>128
         for index in range(self.frames.count()):
             item = self.frames.item(index); name = item.text(); label = labels.get(name,{})
@@ -615,6 +670,9 @@ class Studio(QMainWindow):
                 issues = predictions[name].get('needs_review_reasons',[])
                 color,text = (('#b52e1e' if light else '#ff8d75'),'; '.join(issues)) if issues else (('#806000' if light else '#f0cc68'),'Mask tự động · chưa kiểm tra')
             else: color,text = self.frames.palette().color(QPalette.ColorRole.Text),'Chưa có mask'
+            if name in qc and qc[name].get('source_context_sha256') and qc[name]['source_context_sha256']==predictions.get(name,{}).get('context_sha256'):
+                status=qc[name]['status'];text+=f" · Auto-QC {status} · IoU {qc[name]['iou']:.3f}"
+                if status=='auto_drop':color='#ff8d75'
             item.setForeground(QColor(color)); item.setToolTip(text)
 
     def select_view(self,name):
@@ -639,6 +697,10 @@ class Studio(QMainWindow):
                     status = f'Mask đã lưu · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
                 else: status = 'Mask cũ không khớp ảnh/ROI/phương pháp · phân đoạn lại.'
             self.label_name = name; self.label_edited = False; self.annotation.set_image(image,mask)
+            if self.manual_debug.isChecked() and self.debug_map.currentIndex()>0:
+                path=directory/'processing/geometric_features'/name/f'{self.debug_map.currentText()}.png'
+                debug=cv2.imread(str(path)) if path.is_file() else None
+                if debug is not None:self.annotation.set_image(debug);status=f'Bản đồ debug: {self.debug_map.currentText()}'
             self.annotation_status.setText(f'{name} · {status}')
         except Exception as exc: self.message(str(exc))
 
@@ -685,11 +747,15 @@ class Studio(QMainWindow):
         if not self.label_edited and self.label_name==name: self.select_view(name)
 
     def segmentation_completed(self,report):
+        self.progress.setValue(100)
         self.refresh_annotation_states()
         if self.label_name and not self.label_edited: self.select_view(self.label_name)
-        self.message(f"{'Đã dừng' if report['cancelled'] else 'Hoàn tất'}: {report['predicted']} mask tự động, "
+        previous_mesh=Path(self.path.text())/'reconstruction/mesh.ply'
+        mesh_note=' Mesh ở tab 3 thuộc lượt trước; chưa được dựng lại từ các mask vừa xử lý.' if previous_mesh.is_file() else ''
+        self.message(f"{'Đã dừng' if report['cancelled'] else 'Hoàn tất phân đoạn'}: {report['predicted']} mask tự động, "
                      f"giữ {report['reviewed_preserved']} nhãn đã kiểm tra, {report['needs_review']} mask có cảnh báo, {len(report['failed'])} ảnh lỗi. "
-                     'Có thể bấm Tái tạo; nhãn dự đoán không được tính là nhãn đã kiểm tra.')
+                     +(' '.join(report['warnings']) if report.get('warnings') else
+                       '100% là tiến trình, chưa xác nhận chất lượng. Có thể bấm Tái tạo sau khi kiểm tra mask; nhãn dự đoán không được tính là nhãn đã kiểm tra.')+mesh_note)
 
     def train_from_labels(self):
         if self.processing(): return
@@ -714,6 +780,8 @@ class Studio(QMainWindow):
             self.message(f"Model mới chưa đạt kiểm tra (IoU {report['validation_iou']:.1%}); chưa thay model đang dùng. Cần thêm nhãn đúng ở nhiều góc.")
 
     def save_label(self):
+        if self.debug_map.currentIndex()>0:
+            self.message('Chuyển về RGB / mask trước khi sửa hoặc lưu nhãn.');return
         if self.processing(): return
         if not self.label_name or self.annotation.mask is None or not self.annotation.mask.any():
             self.message('Chưa có mask để lưu.'); return

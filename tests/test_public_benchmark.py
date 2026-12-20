@@ -6,12 +6,26 @@ import unittest
 from unittest.mock import patch
 import cv2
 import numpy as np
-from scripts.run_public_benchmark import prepare_selection,selection_fingerprint
+from scripts.run_public_benchmark import prepare_selection,selection_fingerprint,mask_input_config
 from transparent3d.config import load_config
 from transparent3d.scene import write_json
 
 
 class PublicBenchmarkTests(unittest.TestCase):
+    def test_prepared_mask_reuse_can_change_only_geometry_compute_not_donors_or_segmentation(self):
+        import copy
+        cfg=load_config();other=copy.deepcopy(cfg)
+        other['reconstruction'].update(grid_resolution=24,image_size=96,iterations=300)
+        self.assertEqual(mask_input_config(cfg),mask_input_config(other))
+        other['reconstruction']['holdout_stride']=7
+        self.assertNotEqual(mask_input_config(cfg),mask_input_config(other))
+        other=copy.deepcopy(cfg);other['segmentation']['closing_size']=9
+        self.assertNotEqual(mask_input_config(cfg),mask_input_config(other))
+        other=copy.deepcopy(cfg);other['workspace']['height_m']=.4
+        self.assertNotEqual(mask_input_config(cfg),mask_input_config(other))
+        other=copy.deepcopy(cfg);other['auto_qc']['enabled']=False
+        self.assertNotEqual(mask_input_config(cfg),mask_input_config(other))
+
     def test_reuse_checks_raw_inputs_mask_bytes_and_provenance_without_fitting(self):
         with TemporaryDirectory() as folder:
             root=Path(folder);source=root/'source';out=root/'out';cfg=load_config()

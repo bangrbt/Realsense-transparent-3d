@@ -119,7 +119,13 @@ def match_pair(first,second,K,D,seed=17):
                 'source':first.xyz[ax],'target_pixels':second.pixels[bx],
                 'weight':float(np.clip(np.sqrt(inliers/50),.5,2.))})
     if not accepted:raise ValueError('Matching giữ lại không xác nhận được cạnh pose graph.')
-    return min(accepted,key=lambda c:c['validation_median_px'])
+    result=min(accepted,key=lambda c:c['validation_median_px'])
+    ba_ids=np.flatnonzero(source_train)
+    ba_errors=np.linalg.norm(camera_pixels(first.xyz[a[ba_ids]],result['T'],K,D)-second.pixels[b[ba_ids]],axis=1)
+    ba_ids=ba_ids[ba_errors<2.5]
+    result.update(ba_source=first.xyz[a[ba_ids]],ba_target_pixels=second.pixels[b[ba_ids]],
+                  ba_source_ids=a[ba_ids],ba_target_ids=b[ba_ids],ba_detector='orb' if orb else 'sift')
+    return result
 
 
 def optimise_graph(poses,edges,max_evaluations=150,support_planes=None):
@@ -227,6 +233,11 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     K=np.array([[intr['fx'],0,intr['cx']],[0,intr['fy'],intr['cy']],[0,0,1.]],float);D=np.array(intr.get('coeffs',[0.]*5))
     exclude_workspace=config.get('pose_refinement',{}).get('exclude_workspace',False)
     session=None if exclude_workspace else AnnotationSession(directory,config,checkpoint)
+    predicted_session=None
+    if config.get('pose_refinement',{}).get('masknet_exclusion',False):
+        from transparent3d.segmentation import resolve_mask_checkpoint
+        resolved=resolve_mask_checkpoint(directory,checkpoint,config['segmentation'])
+        if resolved:predicted_session=AnnotationSession(directory,config,resolved)
     labels={} if exclude_workspace else (read_json(directory/'labels.json') if (directory/'labels.json').exists() else {})
     frames=[];planes=[];original=[anchor];cache=output/'features';cache.mkdir(exist_ok=True)
     names=['__initialization__']+[r['stem'] for r in records]
@@ -241,6 +252,9 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
             if exclude_workspace and image is not None:mask=workspace_exclusion(directory,record,image,K,config)
             elif name in labels and labels[name].get('source')=='manual': mask=cv2.imread(str(directory/labels[name]['path']),0)
             else: mask,_=session.predict(record)
+            if predicted_session is not None:
+                prediction,_=predicted_session.predict(record)
+                mask=cv2.bitwise_or(mask,cv2.dilate(np.uint8(prediction>0)*255,np.ones((25,25),np.uint8)))
             original.append(validate_pose(record['T_cam_from_world']))
         if image is None or depth is None or mask is None: raise ValueError(f'Thiếu ảnh/depth/mask {name}')
         try:planes.append(depth_support_plane(depth,mask,K,D,intr['depth_scale'],original[-1]))
@@ -269,16 +283,19 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     for index,(i,j) in enumerate(sorted(pairs)):
         if cancelled and cancelled(): raise InterruptedError('Đã dừng hiệu chỉnh pose.')
         try:
-            context=hashlib.sha256((frames[i].context+frames[j].context+'pair_v3').encode()).hexdigest()[:12]
+            context=hashlib.sha256((frames[i].context+frames[j].context+'pair_v4_BA_train_tracks').encode()).hexdigest()[:12]
             path=pair_cache/f'{i:03d}_{j:03d}_{context}.npz'
             if path.exists():
                 with np.load(path,allow_pickle=False) as data:
                     if 'error' in data:raise ValueError(str(data['error']))
                     edge={k:data[k] for k in ('T','source','target_pixels')}
                     edge.update(inliers=int(data['inliers']),weight=float(data['weight']),validation_median_px=float(data['validation_median_px']))
+                    edge.update({k:data[k] for k in ('ba_source','ba_target_pixels','ba_source_ids','ba_target_ids')})
+                    edge['ba_detector']=str(data['ba_detector'])
             else:
                 edge=match_pair(frames[i],frames[j],K,D,seed=17+i*len(frames)+j)
-                np.savez_compressed(path,**{k:edge[k] for k in ('T','source','target_pixels','inliers','weight','validation_median_px')})
+                np.savez_compressed(path,**{k:edge[k] for k in ('T','source','target_pixels','inliers','weight','validation_median_px',
+                    'ba_source','ba_target_pixels','ba_source_ids','ba_target_ids','ba_detector')})
             edge.update(i=i,j=j);edges.append(edge)
         except (ValueError,cv2.error) as exc:
             rejected[f'{names[i]}->{names[j]}']=str(exc)
@@ -303,6 +320,9 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
             image=cv2.imread(str(directory/'color'/f'{name}.png'));depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
             if exclude_workspace:mask=workspace_exclusion(directory,records[index-1],image,K,config)
             else:mask=cv2.imread(str(directory/labels[name]['path']),0) if name in labels and labels[name].get('source')=='manual' else session.predict(records[index-1])[0]
+            if predicted_session is not None:
+                prediction,_=predicted_session.predict(records[index-1])
+                mask=cv2.bitwise_or(mask,cv2.dilate(np.uint8(prediction>0)*255,np.ones((25,25),np.uint8)))
         orb_frames[index]=extract_features(name,image,depth,mask,K,D,intr['depth_scale'],4000,'orb')
         return orb_frames[index]
     isolated=sorted(set(range(len(frames)))-reachable())
@@ -326,6 +346,19 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     fitted,solver=optimise_graph(tree,local,support_planes=[planes[i] for i in keep])
     hard_support=all(planes[i] is not None for i in keep)
     if hard_support:fitted,solver=optimise_support_graph(fitted,local,[planes[i] for i in keep])
+    bundle_report={'applied':False,'reason':'disabled'}
+    if (config or {}).get('pose_refinement',{}).get('bundle_adjustment',False):
+        from transparent3d.bundle_adjustment import bundle_from_edges
+        candidate,bundle_report=bundle_from_edges(fitted,local,K,D,[planes[i] for i in keep],
+            max_points=(config or {})['pose_refinement'].get('ba_max_points',200),
+            max_evaluations=(config or {})['pose_refinement'].get('ba_max_evaluations',60))
+        candidate_global=original.copy();candidate_global[keep]=candidate
+        graph_global=original.copy();graph_global[keep]=fitted
+        graph_error=heldout_errors(graph_global,edges,K,D);ba_error=heldout_errors(candidate_global,edges,K,D)
+        if bundle_report.get('applied') and np.median(ba_error)<=np.median(graph_error)+.1 and np.percentile(ba_error,90)<=np.percentile(graph_error,90)+.2:
+            fitted=candidate
+        else:
+            bundle_report.update(applied=False,fallback='refined_PnP_pose_graph',reason='nonconvergence_or_reserved_matches_worsened')
     refined=original.copy();refined[keep]=fitted
     before=heldout_errors(original,edges,K,D);after=heldout_errors(refined,edges,K,D)
     plane_count=sum(p is not None for i,p in enumerate(planes) if i in keep)
@@ -336,11 +369,13 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     if require_plane and not plane_supported:accepted=False
     report={'method':'SIFT_ORB_opaque_background_RGBD_rigid_PnP_robust_pose_graph','accepted':accepted,
             'foreground_exclusion':'projected_workspace_without_labels' if exclude_workspace else 'segmentation_or_reviewed_masks',
+            'predicted_mask_exclusion':predicted_session is not None,
+            'predicted_mask_dilation_px':12 if predicted_session is not None else 0,
             'manual_labels_used':not exclude_workspace and bool(labels),
             'reference':'empty_table_initialization','views':len(records),'edges':len(edges),'candidate_pairs':len(pairs),
             'heldout_pair_median_px_before':float(np.median(before)),'heldout_pair_median_px_after':float(np.median(after)),
             'heldout_pair_p90_px_before':float(np.percentile(before,90)),'heldout_pair_p90_px_after':float(np.percentile(after,90)),
-            'solver':solver,'excluded_frames':[names[i] for i in excluded],'rejected_pairs':rejected,'metric_accuracy_independently_verified':False,
+            'solver':solver,'bundle_adjustment':bundle_report,'excluded_frames':[names[i] for i in excluded],'rejected_pairs':rejected,'metric_accuracy_independently_verified':False,
             'support_plane_constraints':plane_supported,'support_plane_views':plane_count,
             'support_height_and_tilt_fixed':hard_support,
             'note':'Reserved background matches validate/select pair transforms and graph acceptance; they are not independent test data or metric ground truth. No object depth surface is fitted.'}

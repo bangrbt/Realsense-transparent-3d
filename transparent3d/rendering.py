@@ -16,6 +16,47 @@ def project_vertices(vertices, pose, K):
     return camera[:, :2]/camera[:, 2:]@K[:2, :2].T+K[:2, 2]
 
 
+def clip_mesh_near_plane(vertices,faces,pose,near=.0101):
+    """Clip triangles at camera Z=near, sharing intersection vertices per edge.
+
+    Classification/topology is discrete, like marching tetrahedra. Intersection
+    positions retain gradients to original world vertices and camera pose.
+    Never clamp projected Z, move the camera, or discard a crossing triangle.
+    """
+    if near<=.01:raise ValueError('Mặt phẳng clipping phải nằm trước ngưỡng chiếu 1 cm.')
+    if not len(faces):return vertices[:0],faces
+    z=(vertices@pose[:3,:3].T+pose[:3,3])[:,2]
+    inside=z.detach()>=near
+    if bool(inside.all()):return vertices,faces
+    flags=inside[faces];counts=flags.sum(1)
+    edges=torch.stack((faces,faces.roll(-1,1)),-1).sort(-1).values
+    unique,inverse=torch.unique(edges.reshape(-1,2),dim=0,return_inverse=True)
+    crossing=inside[unique].sum(1)==1;cut=unique[crossing]
+    edge_ids=faces.new_full((len(unique),),-1)
+    edge_ids[crossing]=torch.arange(len(cut),device=faces.device)+len(vertices)
+    per_face=edge_ids[inverse].reshape(-1,3)
+    if len(cut):
+        a,b=cut.unbind(1);t=(near-z[a])/(z[b]-z[a])
+        intersections=vertices[a]+t[:,None]*(vertices[b]-vertices[a])
+        expanded=torch.cat((vertices,intersections),0)
+    else:expanded=vertices
+    triangles=[faces[counts==3]]
+    for count in (1,2):
+        rows=torch.nonzero(counts==count).flatten()
+        if not len(rows):continue
+        pivot=(flags[rows] if count==1 else ~flags[rows]).long().argmax(1)
+        front=per_face[rows,pivot];back=per_face[rows,(pivot+2)%3]
+        if count==1:
+            triangles.append(torch.stack((faces[rows,pivot],front,back),1))
+        else:
+            first=faces[rows,(pivot+1)%3];second=faces[rows,(pivot+2)%3]
+            triangles.extend((torch.stack((first,second,back),1),torch.stack((first,back,front),1)))
+    clipped=torch.cat(triangles,0)
+    if not len(clipped):return vertices[:0],faces[:0]
+    used,remapped=torch.unique(clipped.reshape(-1),sorted=True,return_inverse=True)
+    return expanded[used],remapped.reshape(-1,3)
+
+
 def cross2(a, b):
     return a[..., 0]*b[..., 1]-a[..., 1]*b[..., 0]
 
@@ -110,6 +151,8 @@ def hard_silhouette(uv, faces, shape):
 
 
 def soft_silhouette(vertices, faces, pose, K, shape, sigma=1.):
+    vertices,faces=clip_mesh_near_plane(vertices,faces,pose)
+    if not len(faces):return vertices.new_zeros(shape)+(vertices.sum()+pose.sum())*0
     uv = project_vertices(vertices, pose, K)
     hard = hard_silhouette(uv.detach(), faces, shape)
     projected = uv[faces]

@@ -84,25 +84,106 @@ def component_diagnostics(components):
              'small_relative_area':bool(areas[i]<.01*largest)} for i,part in enumerate(components)]
 
 
-def surface_metrics(prediction, reference, samples=15000, seed=17):
+def surface_metrics(prediction, reference, samples=15000, seed=17,thresholds_mm=(1,2,5)):
     if not prediction.has_triangles() or not reference.has_triangles():
         raise ValueError('Cần hai mesh có tam giác, cùng hệ tọa độ và đơn vị mét.')
     o3d.utility.random.seed(seed)
+    if samples<16 or len(thresholds_mm)==0 or any(not np.isfinite(v) or v<=0 for v in thresholds_mm):
+        raise ValueError('Cần ≥16 mẫu và ngưỡng F-score dương hữu hạn theo mm.')
     def distance(first, second):
         scene = o3d.t.geometry.RaycastingScene(nthreads=2)
         scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(second))
-        points = np.asarray(first.sample_points_uniformly(samples).points).astype(np.float32)
-        return scene.compute_distance(o3d.core.Tensor(points)).numpy()
-    forward = distance(prediction, reference); backward = distance(reference, prediction)
+        cloud=first.sample_points_uniformly(samples,use_triangle_normal=True)
+        points = np.asarray(cloud.points).astype(np.float32)
+        normals=np.asarray(cloud.normals)
+        closest=scene.compute_closest_points(o3d.core.Tensor(points))
+        target_normals=closest['primitive_normals'].numpy()
+        valid=(np.linalg.norm(normals,axis=1)>.5)&(np.linalg.norm(target_normals,axis=1)>.5)
+        dot=np.clip((normals[valid]*target_normals[valid]).sum(1),-1,1)
+        angles=np.degrees(np.arccos(dot));unoriented=np.degrees(np.arccos(abs(dot)))
+        return scene.compute_distance(o3d.core.Tensor(points)).numpy(),angles,unoriented
+    forward,fa,fu = distance(prediction, reference); backward,ba,bu = distance(reference, prediction)
     both = np.concatenate((forward, backward))*1000
     thresholds = {}
-    for mm in (1, 2, 5):
+    for mm in thresholds_mm:
         precision = float(np.mean(forward <= mm/1000)); recall = float(np.mean(backward <= mm/1000))
-        thresholds[str(mm)] = {'precision': precision, 'recall': recall,
+        thresholds[f'{mm:g}'] = {'precision': precision, 'recall': recall,
                                'fscore': 2*precision*recall/max(precision+recall, 1e-12)}
     return {'symmetric_mean_mm': float(both.mean()), 'median_mm': float(np.median(both)),
+            'chamfer_l1_mm':float(both.mean()),
+            'chamfer_l2_mm2':float(.5*(np.mean(forward**2)+np.mean(backward**2))*1e6),
+            'normal_angular_error_mean_deg':float(np.concatenate((fa,ba)).mean()) if len(fa)+len(ba) else None,
+            'normal_angular_error_unoriented_mean_deg':float(np.concatenate((fu,bu)).mean()) if len(fu)+len(bu) else None,
             'p95_mm': float(np.percentile(both, 95)), 'thresholds_mm': thresholds,
             'registration': 'none_same_metric_coordinate_system_required'}
+
+
+def align_meshes(prediction,reference,table_planes=None,max_distance_m=.03):
+    """Rigid metric registration only. Never fit scale to the ground truth."""
+    import copy
+    from scipy.spatial.transform import Rotation
+    source=copy.deepcopy(prediction);source.compute_vertex_normals();reference.compute_vertex_normals()
+    planes=table_planes or {'prediction':[0,0,1,0],'reference':[0,0,1,0]}
+    def plane(values):
+        values=np.asarray(values,float);length=np.linalg.norm(values[:3])
+        if values.shape!=(4,) or length<1e-8:raise ValueError('Mặt bàn cần [nx,ny,nz,d], theo mét.')
+        return values[:3]/length,values[3]/length
+    a,da=plane(planes['prediction']);b,db=plane(planes['reference'])
+    rotation=Rotation.align_vectors(b[None],a[None])[0].as_matrix()
+    delta=reference.get_center()-rotation@source.get_center()
+    translation=-db*b-rotation@(-da*a)+(np.eye(3)-np.outer(b,b))@delta
+    initial=np.eye(4);initial[:3,:3]=rotation;initial[:3,3]=translation
+    first=source.sample_points_uniformly(5000);second=reference.sample_points_uniformly(5000)
+    result=o3d.pipelines.registration.registration_icp(first,second,max_distance_m,initial,
+        o3d.pipelines.registration.TransformationEstimationPointToPoint(False),
+        o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100))
+    if result.fitness<.25 or not np.isfinite(result.transformation).all():raise ValueError('ICP không đủ overlap; không chấm điểm trên căn chỉnh lỗi.')
+    transform=result.transformation
+    # ICP must not quietly invalidate the supplied table constraint.
+    if np.degrees(np.arccos(np.clip((transform[:3,:3]@a)@b,-1,1)))>5:
+        raise ValueError('ICP làm lệch pháp tuyến mặt bàn quá 5°.')
+    source.transform(transform)
+    report=dict(method='table_plane_then_rigid_ICP',T_reference_from_prediction=transform.tolist(),
+        scale=1.,geometry_rescaled=False,fitness=result.fitness,inlier_rmse_m=result.inlier_rmse,
+        table_planes_supplied=table_planes is not None,
+        warning='Rigid registration can conceal pose offsets; inspect unaligned metrics too.')
+    return source,report
+
+
+def region_mesh(mesh,spec):
+    result=o3d.geometry.TriangleMesh(mesh);triangles=np.asarray(mesh.triangles)
+    if 'face_ids' in spec:
+        ids=np.asarray(spec['face_ids'],int)
+        if len(ids) and (ids.min()<0 or ids.max()>=len(triangles)):raise ValueError('Region face_ids ngoài mesh.')
+        selected=np.zeros(len(triangles),bool);selected[ids]=True
+    else:
+        centers=np.asarray(mesh.vertices)[triangles].mean(1)
+        lower=np.asarray(spec['min'],float);upper=np.asarray(spec['max'],float)
+        if lower.shape!=(3,) or upper.shape!=(3,) or np.any(upper<=lower):raise ValueError('Region bounds không hợp lệ.')
+        selected=((centers>=lower)&(centers<=upper)).all(1)
+    result.remove_triangles_by_mask(~selected);result.remove_unreferenced_vertices();result.compute_vertex_normals()
+    return result
+
+
+def evaluate_geometry(prediction,reference,align=False,thresholds_mm=(1,2,5),regions=None,table_planes=None,samples=15000):
+    raw=surface_metrics(prediction,reference,samples=samples,thresholds_mm=thresholds_mm)
+    working=prediction;registration={'method':'none','scale':1.,'geometry_rescaled':False}
+    if align:working,registration=align_meshes(prediction,reference,table_planes)
+    result=dict(raw=raw,aligned=surface_metrics(working,reference,samples=samples,thresholds_mm=thresholds_mm) if align else raw,
+                registration=registration,regions={},ground_truth_used_for_training=False)
+    # Preserve the legacy top-level metric keys for existing CLI consumers.
+    result.update({k:v for k,v in result['aligned'].items() if k!='registration'})
+    result['registration_details']=registration
+    if not align:result['registration']=raw['registration']
+    for name,spec in (regions or {}).items():
+        first,second=region_mesh(working,spec['prediction']),region_mesh(reference,spec['reference'])
+        if not first.has_triangles() or not second.has_triangles():
+            result['regions'][name]={'status':'unavailable_empty_region'};continue
+        metrics=surface_metrics(first,second,samples=samples,thresholds_mm=thresholds_mm)
+        metrics.update(prediction_area_fraction=first.get_surface_area()/working.get_surface_area(),
+                       reference_area_fraction=second.get_surface_area()/reference.get_surface_area())
+        result['regions'][name]=metrics
+    return result
 
 
 def raycast_silhouettes(mesh, shapes_poses, K):
