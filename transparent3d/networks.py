@@ -24,7 +24,7 @@ class Transparent3DMaskNet(nn.Module):
     """
     format_name = 'transparent3d-mask-v2'
 
-    def __init__(self, input_channels=5, multitask=False, context=False):
+    def __init__(self, input_channels=5, multitask=False, context=False, normalized=False):
         super().__init__()
         if input_channels not in (5,7):raise ValueError('MaskNet chỉ hỗ trợ schema 5 hoặc 7 kênh.')
         self.input_channels=input_channels;self.multitask=bool(multitask)
@@ -47,6 +47,16 @@ class Transparent3DMaskNet(nn.Module):
         if multitask:
             self.boundary_head=nn.Conv2d(16,1,1)
             self.normal_head=nn.Conv2d(16,3,1)
+
+        if normalized:
+            if not context:
+                raise ValueError('Normalized two-stage heads require context')
+            self.format_name = 'transparent3d-mask-multitask-v3'
+            for block in (self.fine,self.middle,self.coarse,self.decode_middle,self.decode_fine):
+                first, _, last, _ = block.convolution
+                channels = first.out_channels
+                block.convolution = nn.Sequential(first, nn.GroupNorm(4,channels), nn.ReLU(),
+                                                  last, nn.GroupNorm(4,channels), nn.ReLU())
 
     def forward(self, image):
         first = self.fine(image)
@@ -73,6 +83,7 @@ def mask_model_from_state(state):
     if fmt==Transparent3DMaskNet.format_name:model=Transparent3DMaskNet()
     elif fmt=='transparent3d-mask-multitask-v1':model=Transparent3DMaskNet(7,True)
     elif fmt=='transparent3d-mask-multitask-v2':model=Transparent3DMaskNet(7,True,context=True)
+    elif fmt=='transparent3d-mask-multitask-v3':model=Transparent3DMaskNet(7,True,context=True,normalized=True)
     else:raise ValueError('Sai định dạng checkpoint Transparent3DMaskNet.')
     model.load_state_dict(state['state_dict'],strict=True)
     return model

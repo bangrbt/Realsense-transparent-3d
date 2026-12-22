@@ -155,7 +155,7 @@ def classical_segment(bgr, roi, options, background=None, foreground=None, negat
 
 
 class LearnedSegmenter:
-    def __init__(self, checkpoint, device):
+    def __init__(self, checkpoint, device, tta_mode=None):
         import torch
         from transparent3d.networks import mask_model_from_state
         self.device = device
@@ -172,6 +172,38 @@ class LearnedSegmenter:
         self.inference_fusion=state.get('inference_fusion','single')
         self.topology_prior=state.get('topology_prior','preserve_all')
         self.probability_threshold=float(state.get('probability_threshold',.5))
+        self.native = None
+        self.native_policy = state.get('native_policy')
+        if self.native_policy is not None:
+            from transparent3d.real_masks import SCHEMA
+            if (self.native_policy not in (SCHEMA,'rgb_gradient_global_context_v2') or self.geometric_schema!='rgb_only_v1'
+                    or 'native_stage' not in state or self.normal_supervision_available):
+                raise ValueError('Invalid native RGB checkpoint schema')
+        self.frozen_weight = state.get('frozen_tta_weight')
+        if self.frozen_weight is not None and (
+                self.geometric_schema != 'rgbd_reprojection_v1' or not 0<=self.frozen_weight<=1
+                or not self.model.multitask or 'native_stage' in state):
+            raise ValueError('Invalid frozen ensemble')
+        self.split_sha256 = state.get('split_sha256')
+        if 'native_stage' in state:
+            self.native = mask_model_from_state(state['native_stage']).to(device).eval()
+            if self.native.input_channels != 7 or not self.native.multitask or not self.model.multitask:
+                raise ValueError('Invalid two-stage network')
+        if self.native_policy=='rgb_gradient_global_context_v2':
+            self.native.global_context=True
+            self.native.residual_bound=float(state.get('residual_bound',4.))
+            if not 0<self.native.residual_bound<=8:
+                raise ValueError('Invalid residual limit')
+        if self.native is not None and state.get("ablation")=="disable_native_residual":
+            self.native.residual_bound=0.
+        self.tta_mode=tta_mode or state.get('tta_mode','hflip')
+        if self.tta_mode not in ('none','hflip','legacy_multiscale'):
+            raise ValueError('Invalid TTA mode')
+        self.model.tta_mode=self.tta_mode
+        if self.native is not None:self.native.tta_mode=self.tta_mode
+        self.model.coarse_window=int(state.get('coarse_window',0))
+        if self.model.coarse_window and self.model.coarse_window<32:
+            raise ValueError('Invalid coarse window')
         self.coarse=None
         if 'coarse_rgb_checkpoint' in state:
             coarse=state['coarse_rgb_checkpoint']
@@ -181,14 +213,73 @@ class LearnedSegmenter:
                 raise ValueError('Chỉ kết hợp hai MaskNet RGB cùng chuẩn, không dùng normal.')
             self.coarse=mask_model_from_state(coarse).to(device).eval()
             self.coarse_size=coarse['image_size']
+        self.multiview = self.native is not None or self.frozen_weight is not None
         self.auxiliary={}
         if not 0<self.probability_threshold<1: raise ValueError('Ngưỡng model không hợp lệ.')
 
-    def segment(self, bgr, roi, background=None, geometric=None):
+    def segment(self, bgr, roi, background=None, geometric=None, *, voting=None):
+
         import torch
         if roi is None or roi.shape != bgr.shape[:2]: raise ValueError('ROI không khớp RGB.')
         if background is not None and background.shape != bgr.shape: raise ValueError('Nền không khớp RGB.')
         x0,y0,x1,y1 = roi_bounds(roi)
+        if self.multiview:
+            from transparent3d.edge_model import coarse, refine
+            from transparent3d.edge_consensus import snap, combine, instances
+            if geometric is None:
+                geometric = np.zeros((7,*roi.shape),np.float32)
+            centers, support = voting if voting is not None else ((),None)
+            if self.native_policy is not None:
+                from transparent3d.real_masks import proposal, native
+                proposals = proposal(self.model,bgr,roi,self.size)
+                out, crops = native(self.native,bgr,roi,proposals,centers)
+                fusion = self.native_policy
+            elif self.native is not None:
+                proposals = coarse(self.model,bgr,geometric,roi,self.size)
+                out, crops = refine(self.native,bgr,geometric,roi,proposals,centers)
+                fusion = 'native_two_stage_flip'
+            else:
+                from transparent3d.frozen_edges import ensemble
+                out = ensemble(self,bgr,geometric,roi,self.frozen_weight)
+                crops, fusion = [], 'frozen_multiscale_flip'
+            self.auxiliary = dict(boundary=out[1:2])
+            if self.normal_supervision_available:
+                self.auxiliary['normal'] = out[2:]
+            raw = out[0]>=self.probability_threshold
+            if self.native_policy is not None or self.frozen_weight is not None:
+                from transparent3d.real_masks import safe_vote
+                mask = safe_vote(raw,out[0],out[1],support) & (roi>0)
+            else:
+                snapped = snap(bgr,out[0],out[1])
+                mask = combine(snapped,support,out[0],out[1]) & (roi>0)
+            self.auxiliary['instances'] = instances(mask,centers)
+            return np.uint8(mask)*255, dict(method='own_Transparent3DMaskNet',checkpoint=self.checkpoint,
+                data_origin=self.data_origin,pretrained_weights_used=False,normal_predictions_exported=self.normal_supervision_available,
+                real_glass_generalization_verified=self.real_glass_generalization_verified,
+                preprocessing=self.preprocessing,geometric_schema=self.geometric_schema,
+                probability_threshold=self.probability_threshold,inference_fusion=fusion,
+                crops=crops,centers=len(centers),consensus=support is not None,changed_pixels=int((mask!=raw).sum()))
+        if self.model.input_channels==7 and self.model.multitask and self.coarse is None and self.tta_mode!='none':
+            from transparent3d.frozen_edges import ensemble
+            if geometric is None:
+                if self.geometric_schema!='rgb_only_v1':
+                    raise ValueError('Multichannel MaskNet requires aligned sensor maps')
+                geometric=np.zeros((7,*roi.shape),np.float32)
+            if self.geometric_schema=='rgb_only_v1':
+                geometric=geometric.copy();geometric[4:]=0
+            values=ensemble(self,bgr,geometric,roi,.5 if self.inference_fusion=='mean_rgb_rgbd' else 1.)
+            self.auxiliary=dict(boundary=values[1:2])
+            if self.normal_supervision_available:self.auxiliary['normal']=values[2:]
+            mask=np.uint8((values[0]>=self.probability_threshold)&(roi>0))*255
+            return clean_scene_mask(mask,self.topology_prior),dict(method='own_Transparent3DMaskNet',
+                checkpoint=self.checkpoint,data_origin=self.data_origin,
+                real_glass_generalization_verified=self.real_glass_generalization_verified,
+                preprocessing=self.preprocessing,geometric_schema=self.geometric_schema,
+                normal_predictions_exported=self.normal_supervision_available,
+                inference_fusion=self.inference_fusion,tta_mode=self.tta_mode,
+                probability_threshold=self.probability_threshold,topology_prior=self.topology_prior,
+                pretrained_weights_used=False,background_supplied=background is not None,
+                input_crop_xywh=[x0,y0,x1-x0,y1-y0])
         cropped = bgr[y0:y1,x0:x1]
         reference = background[y0:y1,x0:x1] if background is not None else None
         if self.model.input_channels==7:
@@ -241,6 +332,7 @@ class LearnedSegmenter:
                       'preprocessing':self.preprocessing,
                       'geometric_schema':self.geometric_schema,
                       'normal_predictions_exported':bool('normal' in self.auxiliary),
+                      'tta_mode':self.tta_mode,
                       'inference_fusion':'mean_two_scale_flip_rgb' if self.coarse is not None else self.inference_fusion,
                       'probability_threshold':self.probability_threshold,
                       'topology_prior':self.topology_prior,

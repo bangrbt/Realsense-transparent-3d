@@ -72,6 +72,11 @@ def session_features(directory,record,records=None,pose_file=None,holdout_stride
                              neighbors,intr.get('coeffs',[0.]*5))
     confidence=pose_confidence(record.get('pose_quality',{}))
     features[4]*=confidence;maps['confidence']*=confidence
+    if not intr.get('support_plane_available',True):
+        features[[4,6]]=0
+        maps['confidence'].fill(0)
+    if not path.is_file():
+        features[5:]=0
     return features,maps
 
 
@@ -279,7 +284,7 @@ def reference_mask(image,reference,roi,handheld=False):
     confidence=np.ones(image.shape[:2],np.float32);H=np.eye(3);matches=0
     if handheld:
         orb=cv2.ORB_create(nfeatures=3000)
-        outside=np.uint8(roi==0)*255
+        outside=cv2.erode(np.uint8(roi==0)*255,np.ones((31,31),np.uint8))
         a,da=orb.detectAndCompute(cv2.cvtColor(reference,cv2.COLOR_BGR2GRAY),None)
         b,db=orb.detectAndCompute(cv2.cvtColor(image,cv2.COLOR_BGR2GRAY),outside)
         if da is None or db is None:raise ValueError('Thiếu ORB nền cho căn chỉnh ảnh bàn trống.')
@@ -289,6 +294,9 @@ def reference_mask(image,reference,roi,handheld=False):
         source=np.float32([a[p.queryIdx].pt for p in pairs]);target=np.float32([b[p.trainIdx].pt for p in pairs])
         H,inliers=cv2.findHomography(source,target,cv2.RANSAC,2.)
         if H is None or inliers.sum()<20:raise ValueError('Homography nền không đáng tin.')
+        xy = target[inliers.ravel()>0]
+        if cv2.contourArea(cv2.convexHull(xy)) < .03*roi.size or not np.isfinite(H).all():
+            raise ValueError('Insufficient spatial support for background homography')
         matches=int(inliers.sum());reference=cv2.warpPerspective(reference,H,(image.shape[1],image.shape[0]))
         confidence=cv2.warpPerspective(np.ones(image.shape[:2],np.float32),H,(image.shape[1],image.shape[0]))
     a=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY).astype(np.float32)/255
@@ -306,6 +314,7 @@ def reference_mask(image,reference,roi,handheld=False):
         confidence*=np.clip(float(inliers.mean()),0,1)
     mask=np.uint8((residual>.12)&(roi>0)&(confidence>.5))*255
     mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    mask[(roi==0)|(confidence<=.5)]=0
     return mask,confidence,dict(method='ORB_planar_SSIM_gradient' if handheld else 'fixed_SSIM_gradient',
         matches=matches,homography=H.tolist(),planar_background_only=handheld,independent_ground_truth=False)
 

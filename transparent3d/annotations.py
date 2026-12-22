@@ -11,11 +11,11 @@ from transparent3d.segmentation import classical_segment, LearnedSegmenter, reso
 
 
 def mask_context(image, roi, background, options, model_digest=None,background_valid=None,selection_digest=None,geometric=None):
-    digest = hashlib.sha256(b'transparent3d-prediction-v5')
+    digest = hashlib.sha256(b'transparent3d-prediction-v6-hflip')
     for array in (image, roi, background,background_valid,geometric):
         if array is None: digest.update(b'none'); continue
         digest.update(str((array.shape,str(array.dtype))).encode()); digest.update(array.tobytes())
-    digest.update(json.dumps({'options':options if model_digest is None else {},'model':model_digest},sort_keys=True).encode())
+    digest.update(json.dumps({'options':options if model_digest is None else {'tta_mode':options.get('tta_mode','hflip')},'model':model_digest},sort_keys=True).encode())
     if selection_digest:digest.update(selection_digest.encode())
     return digest.hexdigest()
 
@@ -73,6 +73,7 @@ class AnnotationSession:
         self.checkpoint = str(checkpoint) if checkpoint else None
         self.model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
         self.predictor = None
+        self.voter = None
         self.plane_reference=None;self.reference_checked=False;self.background_valid=None
         self.selector=None;self.selector_checked=False;self.selector_error=None
         self.selection_progress=progress;self.cancelled=cancelled
@@ -128,24 +129,29 @@ class AnnotationSession:
 
     def context(self,image,roi,background):
         return mask_context(image,roi,background,self.config['segmentation'],self.model_digest,self.background_valid,
-                            self.selector.key if self.selector is not None else self.support.key)
+                            self.voter.key if self.voter else self.selector.key if self.selector is not None else self.support.key)
 
     def predict(self,record,force=False):
         name = record['stem']; image,roi,background = self.inputs(record)
         geometric=None;maps={}
         if self.checkpoint:
-            if self.predictor is None:self.predictor=LearnedSegmenter(self.checkpoint,self.device)
+            if self.predictor is None:self.predictor=LearnedSegmenter(self.checkpoint,self.device,tta_mode=self.config["segmentation"].get("tta_mode","hflip"))
+            if getattr(self.predictor,"multiview",False) and self.voter is None:
+                from transparent3d.edge_consensus import SessionHull
+                self.voter = SessionHull(self.directory,self.records,self.K,self.intrinsics,self.volume,
+                    self.config.get('reconstruction',{}).get('holdout_stride',5),self.model_digest+'-'+self.predictor.tta_mode)
             if self.predictor.model.input_channels==7:
                 from transparent3d.zero_label import session_features
                 geometric,maps=session_features(self.directory,record,self.records,
                     holdout_stride=self.config.get('reconstruction',{}).get('holdout_stride',5),geometric_schema=self.predictor.geometric_schema)
         context = mask_context(image,roi,background,self.config['segmentation'],self.model_digest,
-            self.background_valid,self.selector.key if self.selector is not None else self.support.key,geometric)
+            self.background_valid,self.voter.key if self.voter else self.selector.key if self.selector is not None else self.support.key,geometric)
         cached = None if force else cached_prediction(self.directory,name,context)
         if cached is not None: return cached
         if self.checkpoint:
-            if self.predictor is None: self.predictor = LearnedSegmenter(self.checkpoint,self.device)
-            mask,provenance = self.predictor.segment(image,roi,background,geometric)
+            if self.predictor is None: self.predictor = LearnedSegmenter(self.checkpoint,self.device,tta_mode=self.config["segmentation"].get("tta_mode","hflip"))
+            voting = self.voter.query(self.predictor,record,roi,self.cancelled) if self.voter else None
+            mask,provenance = self.predictor.segment(image,roi,background,geometric,**({"voting":voting} if voting else {}))
             mask,provenance = self.support.apply(name,mask,roi,provenance)
         elif self.selector is not None:
             if name not in self.selector.masks:raise ValueError('Không dùng pose bị loại để phân đoạn đa góc.')
@@ -211,6 +217,9 @@ def predict_session(directory,config,checkpoint=None,device='cpu',progress=None,
                 _,metadata = session.predict(record)
                 report['predicted']+=1
                 if metadata['needs_review_reasons']: report['needs_review']+=1
+            except InterruptedError:
+                report["cancelled"] = True
+                break
             except (OSError,ValueError,RuntimeError,cv2.error) as exc: report['failed'][name]=str(exc)
         if progress: progress(index,total,name)
     write_json(session.directory/'prediction_report.json',report)

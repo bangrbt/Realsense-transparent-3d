@@ -40,7 +40,8 @@ def check_split_sources(training,validation,testing):
     return dict(sources=groups,object_ids={k:sorted(v) for k,v in objects.items()},split_unit='scene_and_physical_object')
 
 
-def public_rows(root,role,cache):
+def public_inputs(root,role):
+    """Only sensor data and camera motion. No labels or object geometry."""
     scene,metadata=source_metadata(root)
     if role=='train' and metadata['split']!='train':raise ValueError('Không train official test.')
     folders=sorted([p for p in scene.iterdir() if p.is_dir() and p.name.isdigit() and (p/'rgb1.png').is_file()],key=lambda p:int(p.name))
@@ -65,6 +66,11 @@ def public_rows(root,role,cache):
     poses={name:matrix@base for name,matrix in poses.items()}
     images={p.name:cv2.imread(str(p/'rgb1.png')) for p in folders}
     depths={p.name:cv2.imread(str(p/'depth1.png'),-1).astype(np.float32)*.001 for p in folders}
+    return scene,metadata,folders,K,poses,images,depths,plane_available
+
+
+def public_rows(root,role,cache):
+    scene,metadata,folders,K,poses,images,depths,plane_available=public_inputs(root,role)
     rows=[];cache=Path(cache);cache.mkdir(parents=True,exist_ok=True)
     pose_signature=json.dumps({k:v.tolist() for k,v in poses.items()},sort_keys=True)
     for folder in folders:

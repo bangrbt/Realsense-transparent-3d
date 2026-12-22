@@ -124,12 +124,14 @@ class ContourTests(unittest.TestCase):
         views=[View(str(i),None,np.uint8(m),p,{}) for i,(p,m) in enumerate(zip(poses,masks))]
         views.append(View('test',None,None,None,{},geometry_holdout=True))
         scene=Scene(K,views,.03,.04)
-        result,info=refine(prior,scene,range(len(poses)),center,.03,False,None)
+        # Legacy circular refinement is now an explicit opt-in. Keep its
+        # historical geometry/accuracy contract separate from clean contour_off.
+        result,info=refine(prior,scene,range(len(poses)),center,.03,False,None,stabilize=True)
         self.assertTrue(info['accepted'],info)
         self.assertTrue(result.is_watertight())
         self.assertGreater(info['refined_train_iou_stride2'],info['prior_train_iou_stride2'])
         error=abs(np.linalg.norm(np.asarray(result.vertices)-center,axis=1)-.012)
         self.assertLess(float(np.mean(error)),.001)
-        unchanged,rejection=refine(truth,scene,range(len(poses)),center,.03,False,None)
+        unchanged,rejection=refine(truth,scene,range(len(poses)),center,.03,False,None,stabilize=True)
         self.assertIs(unchanged,truth)
         self.assertEqual(rejection['reason'],'no_train_improvement')

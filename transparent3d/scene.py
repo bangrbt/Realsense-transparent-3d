@@ -93,10 +93,15 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         volume = read_json(directory/'workspace.json'); radius = float(volume['radius_m']); height = float(volume['height_m'])
     if min(radius, height) <= 0:
         raise ValueError('Kích thước vùng quét phải dương.')
-    predictor = LearnedSegmenter(checkpoint, device) if checkpoint else None
+    predictor = LearnedSegmenter(checkpoint, device,tta_mode=config["segmentation"].get("tta_mode","hflip")) if checkpoint else None
     from transparent3d.contour_support import ContourSupport
     support=ContourSupport(directory,checkpoint,records,config.get('reconstruction',{}).get('holdout_stride',5))
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
+    voter = None
+    if masks_dir is None and predictor is not None and getattr(predictor,"multiview",False):
+        from transparent3d.edge_consensus import SessionHull
+        voter = SessionHull(directory,records,K,intrinsics,dict(radius_m=radius,height_m=height),
+                            config.get('reconstruction',{}).get('holdout_stride',5),model_digest+'-'+predictor.tta_mode)
     views = []; rejected = {}
     plane_reference=None;reference_checked=False
     selector=None
@@ -145,7 +150,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             geometric,_=session_features(directory,record,records,holdout_stride=config.get('reconstruction',{}).get('holdout_stride',5),geometric_schema=predictor.geometric_schema)
         if masks_dir is None and not (name in labels and labels[name].get('source')=='manual'):
             cached = cached_prediction(directory,name,mask_context(image,roi,background,config['segmentation'],model_digest,background_valid,
-                selector.key if selector is not None else support.key,geometric))
+                voter.key if voter else selector.key if selector is not None else support.key,geometric))
         if masks_dir is not None:
             path = Path(masks_dir)/f'{name}.png'
             if not path.is_file():
@@ -165,7 +170,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             mask=selector.masks[name].copy();mask[roi==0]=0
             provenance=dict(selector.metadata[name],source='automatic_prediction',human_reviewed=False)
         elif predictor is not None:
-            mask, provenance = predictor.segment(image, roi, background,geometric)
+            voting = voter.query(predictor,record,roi) if voter else None
+            mask, provenance = predictor.segment(image, roi, background,geometric,**({"voting":voting} if voting else {}))
             mask, provenance = support.apply(name,mask,roi,provenance)
         elif background_valid is not None:
             from transparent3d.background import segment_reference

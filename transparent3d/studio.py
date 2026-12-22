@@ -353,6 +353,8 @@ class Studio(QMainWindow):
         config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
         config['segmentation']['use_scene_model']=self.scene_model.isChecked()
         config['segmentation']['export_geometric_features']=self.manual_debug.isChecked()
+        if not self.manual_debug.isChecked():
+            config['segmentation']['rgb_refinement']='geometric'
         return config
 
     def toggle_manual_debug(self,enabled):

@@ -52,6 +52,14 @@ def build(root, destination):
         or any(v.pose_source!='calibrated' for v in scene.views)
         or np.any(read_json(root/'intrinsics.json')['coeffs'])):
         raise ValueError('Cần phiên pinhole đã hiệu chuẩn và đủ góc quan sát.')
+    from transparent3d.edge_consensus import quality
+    from transparent3d.zero_label import pose_confidence
+    weights = {i:quality(scene.views[i].image,np.float32(scene.views[i].mask>0),
+                         pose_confidence(scene.views[i].pose_quality)) for i in train}
+    train = [i for i in train if weights[i]>0]
+    if len(train)<24:
+        raise ValueError('Insufficient reliable views after excluding glare, blur and low pose confidence')
+    info['donor_weights'] = {scene.views[i].name:weights[i] for i in train}
     donors=[scene.views[i] for i in train]
     reconstruction_preflight([v.pose for v in donors],90.)
     from transparent3d.volume import fit_volume
@@ -61,7 +69,7 @@ def build(root, destination):
         raise ValueError('Không xác định được vùng vật an toàn.')
     step=max(.001,float(max(scale))/85)
     axes=[np.arange(a,b,step,dtype=np.float32) for a,b in zip(center-scale,center+scale)]
-    field=consensus(axes,donors,scene.K)
+    field=consensus(axes,donors,scene.K,weights=[weights[i] for i in train])
     field=np.maximum(gaussian_filter(field,1.),-axes[2]-.0005)
     if not np.isfinite(field).all() or any(np.take(field,[0,-1],axis=k).min()<=0 for k in range(3)):
         raise ValueError('Vùng quan sát không đủ tạo đường bao hỗ trợ.')
@@ -95,7 +103,7 @@ class ContourSupport:
         if set(self.info['projections'])!={r['stem'] for r in records} or any(
                 digest(self.folder/(name+'.png'))!=value for name,value in self.info['projections'].items()):
             raise ValueError('Ảnh hỗ trợ đã thay đổi, không tái sử dụng cache.')
-        self.key=digest(path)
+        self.key='soft-v2-'+digest(path)
 
     def apply(self,name,mask,roi,metadata):
         if not self.key:
@@ -106,11 +114,7 @@ class ContourSupport:
         silhouette=cv2.imread(str(path),0)
         if silhouette is None or silhouette.shape!=mask.shape:
             raise ValueError('Sai kích thước đường bao hỗ trợ.')
-        # Keep the observed boundary in an uncertainty band. Correct only
-        # discordant pixels well inside/outside the multi-view projection.
-        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(7,7))
-        core=cv2.erode(silhouette,kernel)
-        limit=cv2.dilate(silhouette,kernel)
-        result=np.uint8((((mask>0)&(limit>0))|(core>0))&(roi>0))*255
+        from transparent3d.edge_consensus import combine
+        result = np.uint8(combine(mask,silhouette) & (roi>0))*255
         return result,dict(metadata,contour_support=self.key,changed_pixels=int((result!=mask).sum()),
                            support_from_training_predictions_only=True)

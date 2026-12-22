@@ -32,6 +32,7 @@ Studio giữ nguyên ba tab: **thu ảnh đa góc → phân đoạn và gán nh�
 | Nội dung | Hướng dẫn |
 |---|---|
 | Cấu trúc thư mục, vị trí kết quả và bảo trì | [WORKSPACE](docs/WORKSPACE.md) |
+| Tái tạo auto, pilot D455 và handoff dữ liệu đa vật | [Runbook hiện hành](docs/engineering_runbook.md) |
 | Pipeline xử lý ảnh và hình học camera | [RGB-D và hình học](docs/GUIDE.md#rgb-rgb-d-và-độ-chính-xác-hình-học) |
 | Luồng không nhãn tay, MaskNet đa nhiệm, BA, Auto-QC và GT | [D455 zero-label](docs/ZERO_LABEL.md) |
 | Test ảnh thật một chai/một cốc với mask chuẩn | [Kiểm tra một vật](docs/SINGLE_OBJECT_TEST.md) |

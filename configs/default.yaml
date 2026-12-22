@@ -41,6 +41,7 @@ pose_refinement:
   feature_count: 2500
   require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
 segmentation:
+  tta_mode: hflip # legacy_multiscale restores historical flip + scale inference
   rgb_refinement: geometric # GrabCut chỉ bật tường minh khi debug/đối chiếu
   automatic_checkpoint: models/transparent3d_mask_multitask.pt
   automatic_model_min_iou: 0.8 # Ngưỡng đăng ký; phải đọc nguồn/scope validation, không chứng minh mọi vật kính

@@ -1,0 +1,15 @@
+# D455 · Phiếu thu dữ liệu một trang
+
+Mỗi vật thể có một ID cố định cho mọi phiên, nền và điều kiện sáng. Với 8 vật, phân trước 5 train, 1 val, 2 blind. Với 6 vật, dùng 3 train, 1 val, 2 blind. Giữ hai ID blind riêng trong toàn bộ quá trình chọn mô hình.
+
+1. Chọn chai có vòi, cốc có quai, lọ miệng mỏng, bình có rãnh và vật có đáy/viền trắng. Dùng nhiều kích thước, độ dày và màu kính. Hai vật blind cần hình dạng khác các vật train. Chỉ thêm vật mục tiêu giữa hai lượt. Đồ đục bên cạnh phải có sẵn ở cả hai lượt, nếu không phép trừ nền sẽ coi chúng là vật mới.
+2. Dùng USB 3, cùng camera và profile RGB/depth ở cả hai lượt. Mặc định CLI yêu cầu 1280 × 720, 30 fps, có thể thương lượng profile thấp hơn theo USB. Kiểm tra profile thực trong intrinsics.json. Chọn điểm origin theo pixel của profile thực, trên bàn trống tại chỗ sẽ đặt vật. Không đặt marker.
+3. Bắt đầu ở khoảng cách thử nghiệm 0,55–0,80 m. Điều chỉnh để vật cao ít nhất 180–250 pixel, gồm đủ vòi và đáy, có khoảng trống 15–20% quanh vật. Cần thấy bàn có họa tiết độc nhất bao quanh workspace. Tránh chỉ dùng lưới lặp đều hoặc nền bóng có phản xạ mạnh.
+4. CLI warm-up 240 frame, khoảng 8 giây ở 30 fps. Nó đọc và khóa RGB exposure, gain, white balance, rồi cố định depth exposure/gain và emitter theo --emitter. Dùng cùng một kết nối camera cho cả hai lượt. Kiểm tra SDK readback trong pair.json. Không đổi đèn, cửa sổ, camera profile hoặc di chuyển bàn sau khi khóa. Khóa này chưa được xác minh trên phần cứng trong đợt triển khai hiện tại.
+5. Dọn sạch workspace. Bấm SPACE để dựng hệ bàn từ depth gốc và bắt đầu lượt bàn trống 30–45 giây. Đi theo hai vòng ở góc nhìn xuống khoảng 25–35° và 45–60°, quanh đủ phía nhìn thấy được. Giữ overlap nền giữa hai góc liên tiếp.
+6. Khi CLI dừng ở bước đặt vật, giữ camera gần góc bắt đầu, đặt vật vào origin rồi rút tay ra. Không ngắt camera. Bấm SPACE cho lượt vật 60–90 giây. Lặp đường đi và hai độ cao. Mục tiêu 48–72 ảnh rõ, cách khoảng 10–15°. Dừng tay ngắn ở từng góc. Phím Q/ESC dừng và giữ các frame đã lưu.
+7. Chọn --table-box là vùng mặt bàn nhìn thấy ở cả hai lượt, loại tường/sàn đứng. ROI vật lấy từ thể tích workspace đã lưu. Có thể dùng --box để chỉ định workspace ảnh, không vẽ đường biên vật. Nếu tư thế thay đổi khiến box không còn bao mặt bàn, chia thành các lượt nhỏ ở từng độ cao.
+8. Chạy auto-mask. Xem session.json và overlays/. Frame không đủ coverage, mờ, lỗi homography hoặc residual nền lớn sẽ bị loại, không tạo nhãn chắc chắn. Nếu vòi/đáy không thấy hoặc nền xuyên kính không tạo thay đổi, chụp lại với khoảng cách/nền tốt hơn. Không xác nhận mask bằng tay trong luồng zero-label.
+9. Xuất dataset với tất cả ID và vai trò đã phân trước. Giữ nguyên RGB, depth_raw và frames.json của nguồn. Output chỉ ghi mask, confidence, QC, metadata và bản sao các ảnh được chấp nhận. Không đưa capture hoặc checkpoint lên Git.
+
+Nhãn được kiểm tra hình học đăng ký và chất lượng ảnh, chưa được xác nhận là silhouette hoàn chỉnh. Pixel kính không quan sát được được bỏ qua khi train. Blind có nghĩa là ID chưa học. Điểm so với mask trừ nền chỉ đo độ đồng thuận với nhãn tự động, chưa là kiểm chứng độ chính xác độc lập hay sai số 3D theo mm.

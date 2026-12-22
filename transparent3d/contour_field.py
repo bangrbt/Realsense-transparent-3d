@@ -24,8 +24,47 @@ def distance_map(view):
     return distance
 
 
-def consensus(axes, views, K, cancelled=None):
+def azimuth_sectors(views, count=8):
+    if count<4:raise ValueError('At least four azimuth sectors required')
+    centers=np.array([-v.pose[:3,:3].T@v.pose[:3,3] for v in views])
+    return np.floor((np.arctan2(centers[:,1],centers[:,0])+np.pi)*count/(2*np.pi)).astype(int)%count
+
+
+def sector_field(votes, sectors, weights=None):
+    """Median within each azimuth sector; require two >=90 degree sectors to carve.
+
+    Unknown projections abstain. This is an opt-in robust visual hull, not a
+    claim to recover concavities invisible in all input silhouettes.
+    """
+    medians=[];ids=sorted(set(sectors.tolist()))
+    for sector in ids:
+        use=sectors==sector;a=votes[...,use];order=np.argsort(a,axis=-1)
+        ordered=np.take_along_axis(a,order,-1);known=np.isfinite(ordered)
+        w=np.ones(int(use.sum()),'f') if weights is None else weights[use]
+        cumulative=np.cumsum(w[order]*known,axis=-1)
+        index=np.argmax(cumulative>=.5*cumulative[...,-1:],axis=-1)
+        value=np.take_along_axis(ordered,index[...,None],-1)[...,0]
+        medians.append(np.where(known.any(-1),value,np.nan))
+    result=np.full(votes.shape[:-1],-np.inf,dtype='f');valid_pairs=np.zeros(result.shape,bool)
+    for i,a in enumerate(ids):
+        for j in range(i+1,len(ids)):
+            delta=abs(a-ids[j]);delta=min(delta,8-delta)
+            if delta<2:continue
+            pair=np.minimum(medians[i],medians[j]);known=np.isfinite(pair)
+            result=np.maximum(result,np.where(known,pair,-np.inf));valid_pairs|=known
+    result[~valid_pairs]=np.nan
+    return result
+
+
+def consensus(axes, views, K, cancelled=None, weights=None, mode='rank_trim'):
     """Trim isolated carving errors. Count only valid projections per node."""
+    if mode not in ('rank_trim','sector_agreement'):raise ValueError('Unknown consensus mode')
+    if not views:raise ValueError('No contour donors')
+    sectors=azimuth_sectors(views) if mode=='sector_agreement' else None
+    if weights is not None:
+        weights = np.asarray(weights,np.float32)
+        if weights.shape!=(len(views),) or not np.isfinite(weights).all() or np.any(weights<=0):
+            raise ValueError('Invalid donor confidence')
     maps = [distance_map(v) for v in views]
     matrices = [np.float32(K @ v.pose[:3]) for v in views]
     focal = float(np.sqrt(K[0, 0]*K[1, 1]))
@@ -51,10 +90,19 @@ def consensus(axes, views, K, cancelled=None):
             votes[..., i] = np.where(depth > .05, sampled*(depth/focal), np.nan)
         valid = np.isfinite(votes).sum(-1)
         # Average a short band around the 96th percentile of signed distances.
-        votes.sort(axis=-1)
-        rank = np.maximum(0, valid-1-np.rint(.04*(valid-1)).astype(int))
-        indices = np.clip(rank[..., None]+np.arange(-1, 2), 0, np.maximum(0, valid-1)[..., None])
-        field = np.take_along_axis(votes, indices, axis=-1).mean(axis=-1)
+        if mode=='sector_agreement':
+            field=sector_field(votes,sectors,weights)
+        elif weights is None:
+            votes.sort(axis=-1)
+            rank = np.maximum(0, valid-1-np.rint(.04*(valid-1)).astype(int))
+            indices = np.clip(rank[..., None]+np.arange(-1, 2), 0, np.maximum(0, valid-1)[..., None])
+            field = np.take_along_axis(votes, indices, axis=-1).mean(axis=-1)
+        else:
+            order = votes.argsort(axis=-1)
+            ordered = np.take_along_axis(votes,order,axis=-1)
+            cumulative = np.cumsum(weights[order]*np.isfinite(ordered),axis=-1)
+            indices = np.argmax(cumulative>=.96*cumulative[...,-1:],axis=-1)
+            field = np.take_along_axis(ordered,indices[...,None],axis=-1)[...,0]
         field[valid < .75*len(views)] = np.nan
         result[:, :, start:start+len(z)] = field.reshape(*shape[:2], -1)
     return result
@@ -149,7 +197,7 @@ def score(mesh, views, K, cancelled):
     return float(np.mean(scores))
 
 
-def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None):
+def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None, *, stabilize=False, consensus_mode='rank_trim'):
     """Guard by camera coverage, mesh topology and train-only reprojection."""
     views = [scene.views[i] for i in training]
     report = dict(accepted=False, method='native_contour_consensus', training_views=len(views),
@@ -175,7 +223,7 @@ def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None)
     step = max(.0008, float((hi-lo).max()/176), float((hi-lo)[:2].max()/135))
     axes = [np.arange(a, b, step, dtype=np.float32) for a,b in zip(lo,hi)]
     report.update(step_mm=1000*step, nodes_xyz=list(map(len, axes)))
-    field = consensus(axes, views, scene.K, cancelled)
+    field = consensus(axes, views, scene.K, cancelled,mode=consensus_mode)
     if not np.isfinite(field).all():
         return keep('insufficient_pixel_coverage')
     # The prior retains influence on weak contours. Limit its contribution
@@ -191,7 +239,9 @@ def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None)
         prior = caster.compute_signed_distance(o3d.core.Tensor(points), nthreads=2).numpy()
         field[band] += .06*np.clip(prior-field[band], -3*step, 3*step)
     field = gaussian_filter(field, sigma=1.)
-    field, report['near_circular_slices'] = stabilize_round_sections(field, axes)
+    report['near_circular_slices']=0
+    report['contour_stabilization']=stabilize
+    if stabilize:field, report['near_circular_slices'] = stabilize_round_sections(field, axes)
     if floor:
         field = np.maximum(field, -axes[2]-.001)
     if ceiling is not None:

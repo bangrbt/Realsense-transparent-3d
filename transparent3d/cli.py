@@ -58,6 +58,9 @@ def parser():
     reconstruct = sub.add_parser('reconstruct', help='Tự học Transparent3DSDF từ RGB/mask và pose đã hiệu chuẩn')
     reconstruct.add_argument('scene', type=Path); reconstruct.add_argument('--out', type=Path, required=True)
     reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
+    reconstruct.add_argument('--geometry-mode',choices=['auto','learned_sdf','contour_field','legacy'],default='auto')
+    reconstruct.add_argument('--consensus-mode',choices=['rank_trim','sector_agreement'],default='rank_trim')
+    reconstruct.add_argument('--contour-on',action='store_true',help='Opt-in legacy round-slice stabilization')
     reconstruct.add_argument('--qc-mesh',type=Path,help='Mesh coarse để Auto-QC trước tối ưu cuối')
     reconstruct.add_argument('--allow-estimated-poses', action='store_true', help='Thí nghiệm với pose ước lượng, không coi là hiệu chuẩn chuẩn')
     reconstruct.add_argument('--refine-background-poses', action='store_true', help='Hiệu chỉnh pose cầm tay từ RGB-D nền đục; lưu riêng pose gốc')
@@ -235,6 +238,27 @@ def main(argv=None):
             if args.allow_incomplete_coverage:options['allow_incomplete_coverage']=True
             config['reconstruction']=options.copy()  # Shared proposal uses exactly the same held-out split.
             select_device(device_name)
+            if args.command=='reconstruct':
+                from transparent3d.geometry_router import load_sensor_scene,reconstruct_routed
+                if args.out.exists():raise ValueError('Use a fresh reconstruction output; existing files are never overwritten')
+                if args.scene.resolve()==args.out.resolve() or args.scene.resolve() in args.out.resolve().parents:
+                    raise ValueError('Keep reconstruction output outside the original scan')
+                if args.qc_mesh or args.refine_background_poses:
+                    raise ValueError('Safe router consumes sensor poses/predictions only; run pose estimation separately')
+                scene=load_sensor_scene(args.scene,args.out,args.mask_model or ROOT/'models/transparent3d_mask_multitask.pt',
+                    config,device_name,args.masks_dir,args.allow_estimated_poses)
+                captured={row['stem']:row for row in read_json(args.scene/'frames.json')}
+                for view in scene.views:
+                    if 'geometry_holdout' not in captured[view.name]:
+                        stride=options.get('holdout_stride',5)
+                        view.geometry_holdout=bool(stride and len(captured)>=10 and view.sequence_index%stride==stride-1)
+                if args.masks_dir:
+                    from transparent3d.table_dataset import apply_pseudo_confidence
+                    apply_pseudo_confidence(scene,args.masks_dir,read_json(args.scene/'intrinsics.json'))
+                _,report=reconstruct_routed(scene,FitConfig.from_dict(options),device_name,args.out,
+                    progress=lambda i,n,q:print(f'{i}/{n} {q:.3f}',flush=True),mode=args.geometry_mode,
+                    consensus_mode=args.consensus_mode,contour_on=args.contour_on)
+                print(json.dumps(report['routing'],indent=2));return 0
             if args.command == 'demo':
                 from transparent3d.synthetic import create_scene
                 path = create_scene(args.out/'input')
@@ -254,8 +278,14 @@ def main(argv=None):
                 predict_session(path,config,checkpoint,device_name,pose_file=pose_file,
                     progress=lambda i,n,name:print(f'Phân đoạn {i}/{n}',flush=True))
             scene = load_scene(path, config, masks, checkpoint, device_name, args.out,pose_file=pose_file)
-            mesh, report = reconstruct(scene, FitConfig.from_dict(options), device_name, args.out,
-                                       progress=lambda step, total, score: print(f'{step}/{total} · training IoU {score:.3f}', flush=True))
+            if args.command=='reconstruct':
+                from transparent3d.geometry_router import reconstruct_routed
+                mesh, report = reconstruct_routed(scene,FitConfig.from_dict(options),device_name,args.out,
+                    progress=lambda step,total,score:print(f'{step}/{total} · training IoU {score:.3f}',flush=True),
+                    mode=args.geometry_mode,consensus_mode=args.consensus_mode,contour_on=args.contour_on)
+            else:
+                mesh, report = reconstruct(scene, FitConfig.from_dict(options), device_name, args.out,
+                    progress=lambda step,total,score: print(f'{step}/{total} · training IoU {score:.3f}',flush=True))
             if args.command == 'demo':
                 import open3d as o3d
                 from transparent3d.evaluation import surface_metrics
