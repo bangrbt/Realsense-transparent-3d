@@ -20,38 +20,46 @@ def reconstruction_preflight(poses,max_gap_deg=120.,allow_incomplete=False):
 def capture_plan(poses,height,options=None):
     """Coverage guide, not an accuracy estimate; azimuth is relative to view 1."""
     options=options or {};levels=np.asarray(options.get('elevation_levels_deg',[20.,40.,60.]),float)
-    sectors=int(options.get('azimuth_sectors',24));tolerance=float(options.get('elevation_tolerance_deg',10.))
-    if sectors<4 or sectors>72 or len(levels)!=3 or not np.isfinite(levels).all():
-        raise ValueError('Kế hoạch cần ba vòng độ cao và 4–72 ô phương vị.')
-    counts=np.zeros((len(levels),sectors),int);anchor=0.
+    sizes=options.get('ring_azimuth_sectors',[options.get('azimuth_sectors',24)]*len(levels))
+    tolerance=float(options.get('elevation_tolerance_deg',10.))
+    ranges=options.get('elevation_ranges_deg')
+    if not 1<=len(levels)<=8 or len(sizes)!=len(levels) or not np.isfinite(levels).all() or any(not isinstance(n,int) or not 4<=n<=72 for n in sizes):
+        raise ValueError('Invalid elevation rings or azimuth sectors (4–72 per ring)')
+    if ranges is not None and (np.asarray(ranges).shape!=(len(levels),2) or not np.isfinite(ranges).all() or any(a>b for a,b in ranges)):
+        raise ValueError('Invalid elevation ranges')
+    reference=options.get('elevation_reference','volume_center')
+    if reference not in ('volume_center','table_origin'):raise ValueError('Unknown elevation reference')
+    counts=[np.zeros(n,int) for n in sizes];anchor=0.
     centers=np.array([-validate_pose(p)[:3,:3].T@np.asarray(p)[:3,3] for p in poses])
     if len(centers):
-        relative=centers-np.array([0.,0.,height*.5])
-        azimuth=np.degrees(np.arctan2(relative[:,1],relative[:,0]))%360;anchor=float(azimuth[0])
+        relative=centers-np.array([0.,0.,height*.5 if reference=='volume_center' else 0.])
+        azimuth=np.degrees(np.arctan2(relative[:,1],relative[:,0]))%360;anchor=float(options.get('anchor_world_azimuth_deg',azimuth[0]))%360
         elevation=np.degrees(np.arctan2(relative[:,2],np.linalg.norm(relative[:,:2],axis=1)))
         for az,el in zip(azimuth,elevation):
             ring=int(np.argmin(abs(levels-el)))
-            if abs(levels[ring]-el)<=tolerance:
-                sector=int(np.floor(((az-anchor)%360)/(360/sectors)+.5))%sectors
-                counts[ring,sector]+=1
-    observed=counts>0;ring_counts=observed.sum(1);missing=np.argwhere(~observed)
+            eligible=(ranges[ring][0]<=el<=ranges[ring][1]) if ranges is not None else abs(levels[ring]-el)<=tolerance
+            if eligible:
+                n=sizes[ring];sector=int(np.floor(((az-anchor)%360)/(360/n)+.5))%n
+                counts[ring][sector]+=1
+    observed=[c>0 for c in counts];ring_counts=[int(o.sum()) for o in observed]
+    missing=[dict(ring=i+1,elevation_deg=float(levels[i]),relative_azimuth_deg=float(j*360/sizes[i]))
+             for i,o in enumerate(observed) for j in np.flatnonzero(~o)]
     next_view=None
-    if len(missing):
-        ring=int(np.argmin(ring_counts));candidates=np.flatnonzero(~observed[ring])
-        covered=np.flatnonzero(observed[ring])
+    if missing:
+        ring=min((i for i,o in enumerate(observed) if not o.all()),key=lambda i:ring_counts[i]/sizes[i])
+        candidates=np.flatnonzero(~observed[ring]);covered=np.flatnonzero(observed[ring]);n=sizes[ring]
         if len(covered):
-            distances=abs(candidates[:,None]-covered[None]);distances=np.minimum(distances,sectors-distances)
+            distances=abs(candidates[:,None]-covered[None]);distances=np.minimum(distances,n-distances)
             sector=int(candidates[np.argmax(distances.min(1))])
         else:sector=int(candidates[0])
-        az=float(sector*360/sectors)
-        next_view={'relative_azimuth_deg':az,'world_azimuth_deg':float((az+anchor)%360),
-                   'elevation_deg':float(levels[ring]),'ring':ring+1}
-    return {'azimuth_sectors':sectors,'elevation_levels_deg':levels.tolist(),
-        'elevation_tolerance_deg':tolerance,'anchor_world_azimuth_deg':anchor,
-        'covered_cells':int(observed.sum()),'target_cells':int(observed.size),
-        'ring_covered_cells':ring_counts.tolist(),'counts':counts.tolist(),
-        'complete':bool(observed.all()),'suggested_next_view':next_view,
-        'accuracy_probability':False,'note':'Counts independent angular cells, not image count or guaranteed 3D accuracy.'}
+        az=float(sector*360/n)
+        next_view=dict(relative_azimuth_deg=az,world_azimuth_deg=float((az+anchor)%360),elevation_deg=float(levels[ring]),ring=ring+1)
+    return dict(azimuth_sectors=int(options.get('azimuth_sectors',24)),ring_azimuth_sectors=list(sizes),
+        elevation_levels_deg=levels.tolist(),elevation_ranges_deg=ranges,elevation_reference=reference,
+        elevation_tolerance_deg=tolerance,anchor_world_azimuth_deg=anchor,covered_cells=sum(ring_counts),target_cells=sum(sizes),
+        ring_covered_cells=ring_counts,counts=[c.tolist() for c in counts],complete=not bool(missing),
+        missing_views=missing,suggested_next_view=next_view,accuracy_probability=False,
+        note='Independent angular cells, not raw frame count or guaranteed 3D accuracy.')
 
 
 def geometry_view_split(views, holdout_stride):
@@ -112,9 +120,9 @@ def reconstruction_quality(per_view, workspace_edge_touched, estimated_poses, wa
             'note': 'Passing silhouette checks does not verify 3D surface accuracy, concavities or dimensions.'}
 
 
-def capture_quality(poses, height):
-    plan=capture_plan(poses,height)
-    if not poses: return {'views':0,'recommended_views':72,'capture_plan':plan}
+def capture_quality(poses, height,options=None):
+    plan=capture_plan(poses,height,options)
+    if not poses: return {'views':0,'recommended_views':plan['target_cells'],'capture_plan':plan}
     poses = [validate_pose(p) for p in poses]
     centers = np.array([-p[:3,:3].T@p[:3,3] for p in poses])
     relative = centers-np.array([0.,0.,height*.5])
@@ -123,7 +131,7 @@ def capture_quality(poses, height):
     elevation = np.degrees(np.arctan2(relative[:,2],np.linalg.norm(relative[:,:2],axis=1)))
     above_table=np.degrees(np.arctan2(centers[:,2],np.linalg.norm(centers[:,:2],axis=1)))
     high=((above_table>=60)&(above_table<=85))
-    return {'views':len(poses),'recommended_views':72,'capture_plan':plan,'max_azimuth_gap_deg':float(gaps[index]),
+    return {'views':len(poses),'recommended_views':plan['target_cells'],'capture_plan':plan,'max_azimuth_gap_deg':float(gaps[index]),
             'suggested_next_azimuth_deg':float((azimuth[index]+gaps[index]/2)%360),
             'elevation_range_deg':[float(elevation.min()),float(elevation.max())],
             'above_table_elevation_range_deg':[float(above_table.min()),float(above_table.max())],

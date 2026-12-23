@@ -1,0 +1,18 @@
+base_config: default.yaml
+segmentation:
+  backend: grounded_sam2
+  foundation:
+    manifest: outputs/.cache/foundation_models/manifest.json
+    text_prompt: 'glass cup. glass bottle. glass bowl. glass jar. glass block.'
+    box_threshold: 0.25
+    text_threshold: 0.20
+    box_nms_iou: 0.50
+    max_objects: 12
+    max_image_box_fraction: 0.85
+    min_mask_pixels: 100
+    min_predicted_iou: 0.45
+    min_stability: 0.80
+    crop_refinement: true
+    crop_padding: 0.20
+    box_padding: 0.025
+    offload_between_stages: true

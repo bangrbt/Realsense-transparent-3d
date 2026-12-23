@@ -73,6 +73,17 @@ class AnnotationSession:
         self.checkpoint = str(checkpoint) if checkpoint else None
         self.model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
         self.predictor = None
+        from transparent3d.foundation_segmentation import enabled, FoundationSegmenter
+        self.foundation_backend = enabled(config['segmentation'], checkpoint)
+        if self.foundation_backend:
+            if config['segmentation'].get('backend') == 'geotrans_sam2':
+                from transparent3d.geotrans import GeoTransSession
+                self.predictor = GeoTransSession(self.directory,self.records,self.intrinsics,self.volume,
+                                                config,device,cancelled,progress)
+                self.predictor.input_loader = self.inputs
+            else:
+                self.predictor = FoundationSegmenter(config['segmentation'].get('foundation', {}), device, cancelled)
+            self.model_digest = self.predictor.key
         self.voter = None
         self.plane_reference=None;self.reference_checked=False;self.background_valid=None
         self.selector=None;self.selector_checked=False;self.selector_error=None
@@ -85,7 +96,7 @@ class AnnotationSession:
                                     config.get('reconstruction',{}).get('holdout_stride',5))
 
     def automatic_selection(self):
-        if self.checkpoint:return None
+        if self.checkpoint or self.foundation_backend:return None
         if self.selector_error:raise ValueError(self.selector_error)
         if not self.selector_checked:
             from transparent3d.automatic_rgbd import build_selector
@@ -119,7 +130,7 @@ class AnnotationSession:
         if background is not None and background.shape!=image.shape: raise ValueError(f'Nền không khớp RGB {name}.')
         self.background_valid=None
         selector=self.automatic_selection()
-        if selector is None and background is None and self.checkpoint is None and self.config['segmentation'].get('projected_background',False):
+        if selector is None and background is None and self.checkpoint is None and not self.foundation_backend and self.config['segmentation'].get('projected_background',False):
             from transparent3d.background import build_background
             if not self.reference_checked:
                 self.plane_reference=build_background(self.directory,self.K,self.intrinsics,self.records,self.config['segmentation']);self.reference_checked=True
@@ -148,7 +159,12 @@ class AnnotationSession:
             self.background_valid,self.voter.key if self.voter else self.selector.key if self.selector is not None else self.support.key,geometric)
         cached = None if force else cached_prediction(self.directory,name,context)
         if cached is not None: return cached
-        if self.checkpoint:
+        if self.foundation_backend:
+            if self.config['segmentation'].get('backend') == 'geotrans_sam2':
+                mask,provenance = self.predictor.segment_record(record)
+            else:
+                mask,provenance = self.predictor.segment(image, roi)
+        elif self.checkpoint:
             if self.predictor is None: self.predictor = LearnedSegmenter(self.checkpoint,self.device,tta_mode=self.config["segmentation"].get("tta_mode","hflip"))
             voting = self.voter.query(self.predictor,record,roi,self.cancelled) if self.voter else None
             mask,provenance = self.predictor.segment(image,roi,background,geometric,**({"voting":voting} if voting else {}))
@@ -175,9 +191,8 @@ class AnnotationSession:
         edge=(mask>0)&(cv2.erode(mask,np.ones((3,3),np.uint8))==0)
         boundary_contact=float(np.count_nonzero(edge&(cv2.distanceTransform(roi,cv2.DIST_L2,5)<=2))/max(1,np.count_nonzero(edge)))
         if boundary_contact>.15: issues.append('Mask bám mép ROI; kiểm tra nền và vị trí vật')
-        overlay = image.copy(); inside = mask>0
-        overlay[inside] = (.55*overlay[inside]+.45*np.array([20,220,250])).astype(np.uint8)
-        cv2.drawContours(overlay,cv2.findContours(mask,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0],-1,(0,220,255),1)
+        from transparent3d.foundation_segmentation import mask_overlay
+        overlay = mask_overlay(image, mask)
         metadata = dict(provenance,source='automatic_prediction',human_reviewed=False,
                         path=f'predictions/{name}.png',overlay_path=f'predictions/overlays/{name}.png',
                         context_sha256=context,mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest(),
@@ -185,8 +200,10 @@ class AnnotationSession:
                         foreground_pixels=area,roi_boundary_contact=boundary_contact,needs_review_reasons=issues)
         if self.predictor is not None and self.predictor.auxiliary:
             folder=self.directory/'predictions/auxiliary';folder.mkdir(parents=True,exist_ok=True)
-            path=folder/f'{name}.npz';np.savez_compressed(path,**self.predictor.auxiliary,
-                confidence=maps.get('confidence',np.zeros(mask.shape,np.float32)))
+            path=folder/f'{name}.npz'
+            auxiliary=dict(self.predictor.auxiliary)
+            auxiliary.setdefault('confidence',maps.get('confidence',np.zeros(mask.shape,np.float32)))
+            np.savez_compressed(path,**auxiliary)
             metadata['auxiliary_path']=str(path.relative_to(self.directory))
             metadata['auxiliary_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
         for path,array in ((self.directory/metadata['path'],mask),(self.directory/metadata['overlay_path'],overlay)):
@@ -204,7 +221,7 @@ def predict_session(directory,config,checkpoint=None,device='cpu',progress=None,
     for index,record in enumerate(session.records,1):
         if cancelled and cancelled(): report['cancelled']=True; break
         name = record['stem']
-        labels = read_json(session.directory/'labels.json') if (session.directory/'labels.json').exists() else {}
+        labels = (read_json(session.directory/'labels.json') if (session.directory/'labels.json').exists() else {}) if not config.get('ignore_manual_labels',False) else {}
         label = labels.get(name,{})
         if label.get('source')=='manual' and label.get('human_reviewed'):
             path = session.directory/label['path']; saved = cv2.imread(str(path),0) if path.is_file() else None

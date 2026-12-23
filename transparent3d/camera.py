@@ -1,5 +1,6 @@
 """A small camera interface; RealSense supplies measurements, not glass geometry."""
 import numpy as np
+import time
 
 
 class ColorControlLock:
@@ -88,10 +89,11 @@ def select_stream_config(rs, pipeline, device, options):
 
 
 class RealSenseCamera:
+    background_streaming = True  # Adapters without this capability retain the synchronous API.
     def __init__(self, options):
         self.options = options; self.pipeline = None; self.intrinsics = None
         self.depth_filters=None
-        self.color_controls=None;self.capture_controls={}
+        self.color_controls=None;self.capture_controls={};self.depth_controls=None
 
     def start(self):
         import pyrealsense2 as rs
@@ -112,6 +114,16 @@ class RealSenseCamera:
                                    depth_scale=sensor.get_depth_scale(), fps=color_profile.fps(),
                                    depth_alignment='color', coordinate_units='meters',
                                    stream_selection=selection, **preferred)
+            # Extrinsics are sensor calibration, distinct from world-camera pose.
+            try:
+                dp=profile.get_stream(rs.stream.depth).as_video_stream_profile()
+                di=dp.get_intrinsics();ex=dp.get_extrinsics_to(color_profile)
+                self.intrinsics['native_depth_intrinsics']=dict(width=di.width,height=di.height,fx=di.fx,fy=di.fy,
+                    cx=di.ppx,cy=di.ppy,coeffs=list(di.coeffs),distortion_model=str(di.model))
+                self.intrinsics['depth_to_color_extrinsics']=dict(rotation_column_major=list(ex.rotation),
+                    translation_m=list(ex.translation),convention='p_color = R_depth_to_color @ p_depth + t_m')
+            except (AttributeError,RuntimeError,TypeError) as exc:
+                self.intrinsics['sensor_calibration_status']='unavailable: '+str(exc)
             self.align = rs.align(rs.stream.color); self.pipeline = pipeline
             if self.options.get('spatial_depth_filter',True):
                 spatial=rs.spatial_filter()
@@ -128,6 +140,10 @@ class RealSenseCamera:
                 self.capture_controls=self.color_controls.lock()
                 for _ in range(8):pipeline.wait_for_frames(5000)
                 self.intrinsics['capture_controls']=dict(self.capture_controls)
+            if self.options.get('lock_depth_controls',False):
+                from transparent3d.capture_table_pair import DepthControls
+                self.depth_controls=DepthControls(sensor,rs.option)
+                self.intrinsics['depth_capture_controls']=self.depth_controls.lock(self.options.get('emitter',1))
         except Exception:
             if self.pipeline is not None:self.stop()
             else:
@@ -139,13 +155,22 @@ class RealSenseCamera:
     def read(self):
         if self.pipeline is None:
             raise RuntimeError('Camera chưa kết nối.')
-        frame = self.align.process(self.pipeline.wait_for_frames(1000))
+        native=self.pipeline.wait_for_frames(1000)
+        native_depth=native.get_depth_frame()
+        frame = self.align.process(native)
         color, depth = frame.get_color_frame(), frame.get_depth_frame()
         if not color or not depth:
             raise RuntimeError('Chưa nhận đủ RGB và depth.')
         raw=np.asanyarray(depth.get_data()).copy()
         result={'color': np.asanyarray(color.get_data()).copy(),'depth':raw,
                 'frame_number': int(color.get_frame_number()), 'timestamp_ms': float(color.get_timestamp())}
+        timestamp_depth=native_depth if native_depth else depth
+        result.update(rgb_timestamp_ms=float(color.get_timestamp()),depth_timestamp_ms=float(timestamp_depth.get_timestamp()),
+            depth_frame_number=int(timestamp_depth.get_frame_number()),host_timestamp_unix=time.time(),host_monotonic_s=time.monotonic())
+        for prefix,sensor_frame in (('rgb',color),('depth',timestamp_depth)):
+            result[prefix+'_timestamp_domain']=(str(sensor_frame.get_frame_timestamp_domain())
+                if hasattr(sensor_frame,'get_frame_timestamp_domain') else None)
+        if native_depth:result['depth_native_raw']=np.asanyarray(native_depth.get_data()).copy()
         if self.capture_controls:result['capture_controls']=dict(self.capture_controls)
         if self.depth_filters:
             filtered=depth
@@ -157,6 +182,7 @@ class RealSenseCamera:
         return result
 
     def stop(self):
+        if self.depth_controls:self.depth_controls.restore();self.depth_controls=None
         if self.color_controls:self.color_controls.restore();self.color_controls=None
         self.capture_controls={}
         self.depth_filters=None

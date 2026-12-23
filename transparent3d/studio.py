@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QThread, QPointF, QRectF
 from PySide6.QtGui import QImage, QPainter, QColor, QPolygonF, QShortcut, QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QLineEdit, QComboBox, QTabWidget, QListWidget,
-                               QFileDialog, QMessageBox, QSpinBox, QDoubleSpinBox, QProgressBar, QScrollArea, QCheckBox)
+                               QFileDialog, QMessageBox, QSpinBox, QListWidgetItem, QDoubleSpinBox, QProgressBar, QScrollArea, QCheckBox)
 
 from transparent3d.config import ROOT, FitConfig
 from transparent3d.camera import RealSenseCamera
@@ -32,10 +32,16 @@ class ImageCanvas(QWidget):
     def __init__(self):
         super().__init__()
         self.image = None; self.mask = None; self.mode = 'view'; self.anchor = None; self.cursor = None
+        self.preview_limit=None;self.preview_rgb=None
         self.setMinimumSize(360, 280)
 
     def set_image(self, image, mask=None):
         self.image = image.copy(); self.mask = mask.copy() if mask is not None else None
+        self.preview_rgb=None
+        if self.preview_limit and mask is None:
+            h,w=image.shape[:2];ratio=min(1.,self.preview_limit/max(h,w))
+            small=cv2.resize(image,(max(1,round(w*ratio)),max(1,round(h*ratio))),interpolation=cv2.INTER_AREA) if ratio<1 else image
+            self.preview_rgb=cv2.cvtColor(small,cv2.COLOR_BGR2RGB)
         self.update()
 
     def image_rect(self):
@@ -54,11 +60,13 @@ class ImageCanvas(QWidget):
         if self.image is None:
             painter.setPen(Qt.GlobalColor.white); painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, 'RGB / mặt nạ')
             return
+        if self.preview_rgb is not None and self.mode in ('view','origin'):
+            rgb=self.preview_rgb;image=QImage(rgb.data,rgb.shape[1],rgb.shape[0],rgb.strides[0],QImage.Format.Format_RGB888)
+            painter.drawImage(self.image_rect(),image);return
         display = self.image.copy()
         if self.mask is not None:
-            selected = self.mask > 0
-            display[selected] = (.55*display[selected]+.45*np.array([20, 220, 250])).astype(np.uint8)
-            cv2.drawContours(display,cv2.findContours(np.uint8(selected),cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0],-1,(0,220,255),1)
+            from transparent3d.foundation_segmentation import mask_overlay
+            display = mask_overlay(display, self.mask)
         rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
         painter.drawImage(self.image_rect(), image)
@@ -143,9 +151,15 @@ class SegmentationThread(QThread):
     def run(self):
         try:
             from transparent3d.pose_refinement import prepare_scene_poses
-            pose_file,_=prepare_scene_poses(self.directory,self.directory/'processing/pose_refinement',self.config,self.checkpoint,
-                progress=lambda i,n,phase:self.status.emit(0,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
-                cancelled=self.isInterruptionRequested)
+            from transparent3d.foundation_segmentation import enabled
+            from transparent3d.segmentation import resolve_mask_checkpoint
+            resolved=resolve_mask_checkpoint(self.directory,self.checkpoint,self.config['segmentation'])
+            if enabled(self.config['segmentation'],resolved):
+                pose_file=None  # Image segmentation does not require metric camera calibration.
+            else:
+                pose_file,_=prepare_scene_poses(self.directory,self.directory/'processing/pose_refinement',self.config,self.checkpoint,
+                    progress=lambda i,n,phase:self.status.emit(0,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
+                    cancelled=self.isInterruptionRequested)
             def progress(index,total,name):
                 self.status.emit(round(100*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
                 self.viewReady.emit(name)
@@ -204,24 +218,11 @@ class ReconstructionThread(QThread):
 
     def run(self):
         try:
-            from transparent3d.reconstruction import reconstruct
-            self.status.emit(0, 'Đang hiệu chỉnh pose nền trước khi phân đoạn...')
-            def segmentation_progress(index,total,name):
-                self.status.emit(round(20*index/max(total,1)),f'Phân đoạn {index}/{total} · ảnh {name}')
-                self.viewReady.emit(name)
-            from transparent3d.pose_refinement import prepare_scene_poses
-            pose_file,_=prepare_scene_poses(self.directory,self.output/'pose_refinement',self.config,self.checkpoint,
-                progress=lambda i,n,phase:self.status.emit(20,f'Hiệu chỉnh pose nền · {phase} {i}/{n}'),
+            from transparent3d.reconstruction_service import run_reconstruction
+            result = run_reconstruction(self.directory,self.config,self.device,self.output,self.checkpoint,
+                progress=lambda i,n,q:self.status.emit(20+round(79*i/max(n,1)),f'{i}/{n} · IoU huấn luyện {q:.1%}'),
+                segmentation_progress=lambda i,n,name:(self.status.emit(round(20*i/max(n,1)),f'Phân đoạn {i}/{n}'),self.viewReady.emit(name)),
                 cancelled=self.isInterruptionRequested)
-            masks=predict_session(self.directory,self.config,self.checkpoint,self.device,pose_file=pose_file,
-                progress=segmentation_progress,cancelled=self.isInterruptionRequested)
-            if masks['cancelled']:raise InterruptedError('Đã dừng phân đoạn theo yêu cầu.')
-            scene = load_scene(self.directory, self.config, checkpoint=self.checkpoint,
-                               device=self.device, artifacts=self.output,pose_file=pose_file)
-            result = reconstruct(scene, FitConfig.from_dict(self.config['reconstruction']), self.device, self.output,
-                                 progress=lambda i, total, score: self.status.emit(20+round(79*i/total),
-                                     'Đang xuất mesh và báo cáo...' if i==total else f'{i}/{total} · IoU huấn luyện {score:.1%}'),
-                                 cancelled=self.isInterruptionRequested)
             self.completed.emit(result)
         except torch.cuda.OutOfMemoryError:
             self.failed.emit('Không đủ VRAM CUDA. Lưu và đóng tác vụ GPU khác rồi chạy lại; ảnh/depth gốc vẫn được giữ.')
@@ -229,16 +230,25 @@ class ReconstructionThread(QThread):
             self.failed.emit(str(exc))
 
 
-class Studio(QMainWindow):
+from transparent3d.scan_controller import ScanStudioMixin
+
+
+class Studio(ScanStudioMixin,QMainWindow):
     def __init__(self, config):
-        super().__init__(); self.config = copy.deepcopy(config); self.camera = None; self.frame = None
+        super().__init__(); self.config = copy.deepcopy(config)
+        cv2.setNumThreads(max(1,min(4,int(config.get('live_scan',{}).get('opencv_threads',2)))))
+        self.camera = None; self.frame = None
         self.pose = None; self.intrinsics = None; self.records = []; self.background = None; self.worker = None
+        self.scan_engine=None;self.scan_sequence=0;self.rgb_sequence=0;self.scan_inspecting=False
+        self.scan_after_stop=None;self.scan_close_pending=False;self.scan_shutdown_started=None;self.scan_last_error=None
+        self.scan_thumbnail_rows=[]
         self.segmentation_worker = None
         self.training_worker = None; self.pending_resegment = False
         self.session_directory = None
         self.background_pose = None
         self.box = None; self.label_name = None; self.label_edited = False
         self.tracker = None; self.pose_report = {}; self.origin_evidence = None
+        self.empty_active=False;self.empty_records=[];self.observed_frames=0;self.phase_observed={'empty':0,'object':0}
         from transparent3d.acquisition import CapturePolicy
         self.capture_policy=CapturePolicy(config.get('capture',{}));self.auto_capture_armed=False
         stamp = datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')).strftime('%Y%m%d_%H%M%S')
@@ -258,7 +268,7 @@ class Studio(QMainWindow):
         self.robot_packet = QLineEdit(); self.robot_packet.setPlaceholderText('Đường dẫn robot_pose.json đang cập nhật')
         controls.addWidget(self.robot_calibration); controls.addWidget(self.robot_packet)
         self.robot_calibration.setVisible(False); self.robot_packet.setVisible(False)
-        self.button(controls, 'Chụp nền trống', self.capture_background)
+        self.empty_button=self.button(controls, 'Chụp nền trống', self.capture_background)
         self.button(controls, 'Khoanh ROI ảnh', lambda: setattr(self.live, 'mode', 'roi'))
         self.button(controls, 'Chụp view có pose (Space)', self.capture)
         self.button(controls, 'Phiên mới', self.new_session)
@@ -279,7 +289,10 @@ class Studio(QMainWindow):
         self.info = QLabel('Giữ vật và nền cố định; di chuyển D455 quanh vật. Chọn tâm bàn trống trước, rồi đặt vật. Pose cầm tay là ước lượng.')
         self.info.setWordWrap(True); controls.addWidget(self.info); controls.addStretch()
         self.tabs = QTabWidget(); layout.addWidget(self.tabs, 1)
-        self.live = ImageCanvas(); self.tabs.addTab(self.live, '1 · Vật cố định · Camera đa góc')
+        self.live = ImageCanvas();self.live.preview_limit=640
+        from transparent3d.scan_widgets import ScanTab
+        self.scan_tab=ScanTab(self.live);self.tabs.addTab(self.scan_tab,'1 · Thu dữ liệu RGB-D đa góc')
+        self.scan_tab.action.connect(self.scan_action)
         self.live.roiSelected.connect(self.select_roi)
         self.live.pointSelected.connect(self.initialise_origin)
         tab = QWidget(); row = QHBoxLayout(tab); self.frames = QListWidget(); self.frames.setMaximumWidth(140)
@@ -363,6 +376,8 @@ class Studio(QMainWindow):
             self.annotation.mode='view';self.debug_map.setCurrentIndex(0)
 
     def connect_camera(self):
+        if self.scan_engine is not None:
+            self.request_scan_stop();return
         if self.processing(): self.message('Chờ xử lý hoàn tất hoặc bấm Dừng xử lý.'); return
         if self.camera is not None:
             self.auto_capture_armed=False;self.capture_policy.reset()
@@ -371,7 +386,16 @@ class Studio(QMainWindow):
             if self.records and self.pose_mode.currentIndex() == 0:
                 raise ValueError("Phiên cầm tay đã dừng: tạo phiên mới để khởi tạo tracking, không ghép hai world frame.")
             self.frame = None; self.pose = None; self.tracker = None
-            self.camera = RealSenseCamera(self.config['camera']); self.intrinsics = self.camera.start()
+            self.camera = RealSenseCamera(self.config['camera'])
+            if self.pose_mode.currentIndex()==0 and getattr(self.camera,'background_streaming',False) is True:
+                from transparent3d.scan_runtime import ScanEngine
+                config=copy.deepcopy(self.config)
+                config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
+                self.scan_engine=ScanEngine(config,Path(self.path.text()),camera=self.camera)
+                self.scan_sequence=self.rgb_sequence=0;self.scan_tracking_sequence=0;self.scan_tab.latest_tracking=None;self.scan_inspecting=False;self.scan_thumbnail_rows=[]
+                self.scan_tab.thumbnails.clear();self.scan_engine.start();self.timer.start(33)
+                self.path.setReadOnly(True);self.message('Đang mở D455 và warm-up trong worker; preview chờ dữ liệu sensor...');return
+            self.intrinsics = self.camera.start()
             self.timer.start(100)
             camera_mode = (f"USB {self.intrinsics.get('usb') or '?'} · "
                            f"{self.intrinsics['width']}×{self.intrinsics['height']} · {self.intrinsics['fps']} fps")
@@ -380,6 +404,9 @@ class Studio(QMainWindow):
             self.camera = None; self.message(str(exc))
 
     def change_pose_mode(self):
+        if self.scan_engine is not None:
+            self.pose_mode.blockSignals(True);self.pose_mode.setCurrentIndex(0);self.pose_mode.blockSignals(False)
+            self.message('Dừng live scan trước khi đổi nguồn pose.');return
         if self.records:
             self.pose_mode.blockSignals(True)
             self.pose_mode.setCurrentIndex(0 if self.records[0]['pose_source'] == 'rgbd_background_estimated' else 1)
@@ -391,7 +418,7 @@ class Studio(QMainWindow):
         self.radius.setEnabled(True); self.height.setEnabled(True)
 
     def request_origin(self):
-        if self.records:
+        if self.records or self.empty_records:
             self.message('Tạo phiên mới trước khi đặt lại tâm/world frame.'); return
         if self.pose_mode.currentIndex() != 0:
             self.message('UR3 lấy world frame từ T_base_from_world trong tệp hiệu chuẩn.'); return
@@ -399,18 +426,35 @@ class Studio(QMainWindow):
         self.message('Dọn vật khỏi vùng quét; bấm tâm đặt vật trên mặt bàn đục phẳng, thấy được nền có họa tiết xung quanh.')
 
     def initialise_origin(self, pixel):
+        if self.scan_engine is not None:
+            if self.frame is None:return
+            self.scan_engine.command('origin',frame=self.frame,pixel=pixel,radius=self.radius.value()/100,height=self.height.value()/100)
+            self.live.mode='view';return
         if self.frame is None or self.intrinsics is None or self.records or self.pose_mode.currentIndex() != 0: return
+        if self.config.get('capture',{}).get('paired_empty_pass',False) and ((Path(self.path.text())/'empty/frames.json').exists() or (Path(self.path.text())/'frames.json').exists()):
+            self.message('Đường dẫn đã có phiên thu; chọn phiên mới để bảo toàn world frame và raw.');return
         try:
             K = intrinsics_matrix(self.intrinsics); distortion = self.intrinsics.get('coeffs',[0.]*5)
             tracking_depth=self.frame.get('depth_filtered',self.frame['depth'])
-            pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion)
+            pose_options=self.config.get('capture_pose',{})
+            if pose_options.get('backend','background')=='aruco_board':
+                from transparent3d.fiducial_pose import ArucoBoardPose
+                from transparent3d.config import ROOT
+                layout=Path(pose_options['layout'])
+                if not layout.is_absolute():layout=ROOT/layout
+                tracker=ArucoBoardPose(layout,self.intrinsics,pose_options)
+                tracker.radius=self.radius.value()/100;tracker.height=self.height.value()/100
+                pose,report=tracker.initialize(self.frame['color'],pixel)
+            elif pose_options.get('backend','background')=='background':
+                pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion)
+                tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
+                tracker.initialise(self.frame['color'],tracking_depth,pose)
+            else:raise ValueError('capture_pose.backend phải là background hoặc aruco_board.')
             normal=pose[:3,2]
             report['table_plane_camera']={'normal':normal.tolist(),'d_m':float(-normal@pose[:3,3]),
                                            'equation':'n.T @ X_camera + d_m = 0'}
             report['input_depth_processing']=copy.deepcopy(self.frame.get('depth_filter_metadata',{'method':'raw'}))
-            tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
-            tracker.initialise(self.frame['color'],tracking_depth,pose)
-            if self.config.get('pose_refinement',{}).get('masknet_exclusion',True):
+            if pose_options.get('backend','background')=='background' and self.config.get('pose_refinement',{}).get('masknet_exclusion',True):
                 from transparent3d.zero_label import live_mask_provider
                 live_config=self.annotation_config();live_config['workspace'].update(radius_m=self.radius.value()/100,height_m=self.height.value()/100)
                 tracker.mask_provider=live_mask_provider(Path(self.path.text()),live_config,self.intrinsics,self.checkpoint.text() or None,self.device.currentText())
@@ -422,6 +466,8 @@ class Studio(QMainWindow):
         except (ValueError,cv2.error) as exc: self.message(str(exc))
 
     def update_frame(self):
+        if self.scan_engine is not None:
+            self.poll_scan_engine();return
         if self.camera is None: return
         try:
             self.frame = self.camera.read(); self.frame['host_timestamp_unix'] = time.time()
@@ -441,7 +487,10 @@ class Studio(QMainWindow):
                 cv2.drawContours(overlay,contours,-1,(0,220,255),1)
             self.live.set_image(overlay)
             self.statusBar().showMessage(f"{len(self.records)} view · pose {'hợp lệ' if self.pose is not None else 'chưa có'} · nền: {self.pose_report.get('inliers',0)} inlier · lỗi {self.pose_report.get('reprojection_rms_px',0):.2f} px")
-            if self.auto_capture_armed and self.records and self.pose is not None:
+            if self.config.get('capture',{}).get('paired_empty_pass',False) and self.tracker is not None:
+                self.log_capture_observation()
+                if self.empty_active and self.pose is not None:self.save_empty_keyframe()
+            if self.auto_capture_armed and not self.empty_active and self.records and self.pose is not None:
                 if len(self.records)>=self.config.get('capture',{}).get('max_views',80):
                     self.auto_capture_armed=False;self.message('Đã đủ số góc tự quét. Kiểm tra phủ góc rồi bấm Tái tạo; A để bật lại.')
                 else:
@@ -458,24 +507,86 @@ class Studio(QMainWindow):
             self.pose = None; self.pose_report = {}
             if self.frame is not None: self.live.set_image(self.frame['color'])
             self.statusBar().showMessage('Không lưu view khi mất pose')
+            if self.config.get('capture',{}).get('paired_empty_pass',False) and self.tracker is not None:self.log_capture_observation()
             self.message(str(exc))
+
+    def capture_identity(self,phase='object'):
+        from transparent3d.capture_metadata import manifest
+        root=Path(self.path.text());ids=self.config.get('capture_identity',{})
+        return manifest(ids.get('object_id',root.name),ids.get('scene_id',root.name),str(root.resolve()),
+            ids.get('background_id','unknown'),ids.get('lighting_id','unknown'),self.config,phase)
+
+    def log_capture_observation(self):
+        import json
+        from transparent3d.capture_metadata import frame_metadata
+        self.observed_frames+=1
+        self.phase_observed['empty' if self.empty_active else 'object']+=1
+        folder=Path(self.path.text())/('empty' if self.empty_active else 'object_observations')
+        folder.mkdir(parents=True,exist_ok=True)
+        with (folder/'capture_observations.jsonl').open('a') as stream:
+            stream.write(json.dumps(dict(**frame_metadata(self.frame,'tracked' if self.pose is not None else 'lost'),pose_quality=self.pose_report))+'\n')
+
+    def save_empty_keyframe(self):
+        from transparent3d.capture_metadata import frame_metadata,save_native_depth
+        root=Path(self.path.text());folder=root/'empty'
+        if not self.empty_records and (folder/'frames.json').exists():
+            self.empty_active=False;self.message('Đã có phiên nền; dùng phiên mới để giữ raw cũ.');return
+        roi=workspace_roi(self.frame['color'].shape[:2],self.pose,intrinsics_matrix(self.intrinsics),self.radius.value()/100,self.height.value()/100)
+        ready,_=self.capture_policy.consider(self.frame['color'],self.pose,self.frame['host_timestamp_unix'],
+            [np.asarray(r['T_cam_from_world']) for r in self.empty_records],self.height.value()/100,roi)
+        if not ready:return
+        name=f'{len(self.empty_records):04d}'
+        for field,array in (('color',self.frame['color']),('depth_raw',self.frame['depth']),('roi',roi)):
+            path=folder/field/(name+'.png')
+            if path.exists():raise ValueError('Refusing to overwrite empty-pass sensor data')
+            write_image(path,array)
+        save_native_depth(folder,name,self.frame)
+        self.empty_records.append(dict(stem=name,sequence_index=len(self.empty_records),pose_valid=True,
+            pose_source=self.pose_report.get('pose_source','rgbd_background_estimated'),pose_frame_id=str(root.resolve()),T_cam_from_world=self.pose.tolist(),
+            pose_quality=copy.deepcopy(self.pose_report),**frame_metadata(self.frame)))
+        if not (folder/'intrinsics.json').exists():
+            write_json(folder/'intrinsics.json',self.intrinsics)
+            write_json(folder/'workspace.json',dict(radius_m=self.radius.value()/100,height_m=self.height.value()/100))
+            write_json(folder/'capture_manifest.json',self.capture_identity('empty'))
+        write_json(folder/'frames.json',self.empty_records)
+        write_json(folder/'keyframes.json',dict(keyframes=[r['stem'] for r in self.empty_records],raw_frames_observed=self.phase_observed['empty']))
+        self.capture_policy.saved(self.frame['host_timestamp_unix'])
 
     def select_roi(self, box):
         self.box = box; self.live.mode = 'view'; self.message(f'Đã khoanh vùng RGB {box}; raw depth không dùng làm hình học vật.')
 
     def capture_background(self):
+        if self.scan_engine is not None:
+            if self.empty_active:self.scan_engine.command('pause');self.empty_active=False
+            else:self.scan_action('background',None)
+            return
+        if self.config.get('capture',{}).get('paired_empty_pass',False):
+            if self.records:
+                self.message('Nền phải thu trước khi đặt vật; tạo phiên mới nếu cần thu lại nền.');return
+            if self.pose is None or self.origin_evidence is None:
+                self.message('Dọn bàn trống và khởi tạo tâm trước khi thu nền.');return
+            self.empty_active=not self.empty_active
+            self.capture_policy.reset()
+            self.message('Đang thu vòng nền trống, di chuyển chậm; bấm Chụp nền trống lần nữa để kết thúc.' if self.empty_active else
+                         'Đã dừng thu nền. Giữ camera nhìn nền có họa tiết, đặt vật; Space bắt đầu lưu góc vật.')
+            return
         if self.frame is None or self.pose is None:
             self.message('Cần RGB và pose hợp lệ để chụp nền trống cùng góc.'); return
         self.background = self.frame['color'].copy(); self.background_pose = self.pose.copy()
         self.message('Đã lấy nền cho góc hiện tại. Đặt lại vật đúng vị trí và giữ camera; nền không dùng lại cho góc khác.')
 
     def toggle_auto_capture(self):
+        if self.scan_engine is not None:
+            self.scan_engine.command('resume' if self.scan_engine.paused else 'pause');return
         if self.processing() or self.camera is None or not self.records:
             self.message('Khởi tạo bàn trống, đặt vật và chụp view đầu bằng Space trước khi bật tự quét.');return
         self.auto_capture_armed=not self.auto_capture_armed;self.capture_policy.reset()
         self.message('Đã bật tự quét; di chuyển camera chậm, đổi độ cao. A để tạm dừng.' if self.auto_capture_armed else 'Đã tạm dừng tự quét; Space vẫn chụp từng view.')
 
     def capture(self,automatic=False):
+        if self.scan_engine is not None:
+            if self.scan_engine.phase=='preview':self.scan_engine.command('phase',phase='object')
+            self.scan_engine.command('manual');return
         count=len(self.records)
         try:
             self.capture_checked()
@@ -516,7 +627,11 @@ class Studio(QMainWindow):
             b = -self.pose[:3, :3].T@self.pose[:3, 3]
             if a@b/(np.linalg.norm(a)*np.linalg.norm(b)) > np.cos(np.radians(5)):
                 self.message('Góc quá gần view trước. Giữ vật cố định, di chuyển camera thêm khoảng 10–15°.'); return
+        if self.empty_active:
+            self.message('Kết thúc thu nền trước khi bắt đầu thu vật.');return
         name = f'{len(self.records):04d}'
+        if (directory/'color'/f'{name}.png').exists() or (directory/'depth_raw'/f'{name}.png').exists():
+            self.message('Tên frame đã tồn tại; tạo phiên mới để bảo toàn raw.');return
         for folder in ('color', 'depth_raw', 'roi', 'labels'): (directory/folder).mkdir(parents=True, exist_ok=True)
         try:
             roi = workspace_roi(self.frame['color'].shape[:2], self.pose, intrinsics_matrix(self.intrinsics), self.radius.value()/100, self.height.value()/100)
@@ -532,19 +647,22 @@ class Studio(QMainWindow):
             self.message('ROI vật không nằm trong ảnh. Chỉnh hướng camera trước khi chụp.');return
         write_image(str(directory/'color'/f'{name}.png'), self.frame['color'])
         write_image(str(directory/'depth_raw'/f'{name}.png'), self.frame['depth'])
+        from transparent3d.capture_metadata import frame_metadata,save_native_depth
+        save_native_depth(directory,name,self.frame)
         if 'depth_filtered' in self.frame:
             write_image(str(directory/'depth_filtered'/f'{name}.png'),self.frame['depth_filtered'])
         write_image(str(directory/'roi'/f'{name}.png'), roi)
         if reference is not None:
             (directory/'background').mkdir(exist_ok=True)
             write_image(str(directory/'background'/f'{name}.png'), reference)
-        source = 'rgbd_background_estimated' if self.pose_mode.currentIndex() == 0 else 'robot_hand_eye'
+        source = self.pose_report.get('pose_source','rgbd_background_estimated') if self.pose_mode.currentIndex() == 0 else 'robot_hand_eye'
         pending_records = self.records + [{'stem':name, 'pose_valid':True, 'pose_source':source,
                              'pose_frame_id':str(directory.resolve()), 'T_cam_from_world':self.pose.tolist(),
                              'frame_number':self.frame['frame_number'],
                              'host_timestamp_unix':self.frame['host_timestamp_unix'],
                              'pose_quality':copy.deepcopy(self.pose_report),
                              'background_same_view':reference is not None}]
+        pending_records[-1].update(frame_metadata(self.frame))
         pending_records[-1]['user_box_xywh']=list(self.box) if self.box else None
         from transparent3d.acquisition import frame_quality
         pending_records[-1]['capture_image_quality']=frame_quality(self.frame['color'],roi)
@@ -552,14 +670,16 @@ class Studio(QMainWindow):
             pending_records[-1]['capture_controls']=copy.deepcopy(self.frame['capture_controls'])
         if 'depth_filter_metadata' in self.frame:
             pending_records[-1]['depth_processing']=copy.deepcopy(self.frame['depth_filter_metadata'])
-        if self.origin_evidence is not None:
+        if self.origin_evidence is not None and not (directory/'initialization/frame.json').exists():
             evidence = directory/'initialization'; evidence.mkdir(exist_ok=True)
             write_image(str(evidence/'empty_table_color.png'),self.origin_evidence['color'])
             write_image(str(evidence/'empty_table_depth.png'),self.origin_evidence['depth'])
             write_json(evidence/'frame.json',{k:v for k,v in self.origin_evidence.items() if k not in ('color','depth')})
+        if not (directory/'capture_manifest.json').exists():write_json(directory/'capture_manifest.json',self.capture_identity())
+        write_json(directory/'keyframes.json',dict(keyframes=[r['stem'] for r in pending_records],raw_frames_observed=self.phase_observed['object']))
         write_json(directory/'intrinsics.json', self.intrinsics)
         write_json(directory/'workspace.json', {'radius_m': self.radius.value()/100, 'height_m': self.height.value()/100})
-        quality = capture_quality([r['T_cam_from_world'] for r in pending_records],self.height.value()/100)
+        quality = capture_quality([r['T_cam_from_world'] for r in pending_records],self.height.value()/100,self.config.get('capture',{}))
         write_json(directory/'capture_quality.json',quality)
         write_json(directory/'frames.json',pending_records)
         self.records = pending_records
@@ -572,8 +692,13 @@ class Studio(QMainWindow):
         self.message(f"Đã lưu {len(self.records)} view · phủ {plan['covered_cells']}/{plan['target_cells']} ô góc. {advice}")
 
     def new_session(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.new_session):return
         if self.processing():
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi đổi phiên.'); return
+        self.empty_active=False;self.empty_records=[];self.observed_frames=0;self.phase_observed={'empty':0,'object':0}
+        self.scan_tab.viewer.packet=None;self.scan_tab.viewer.update();self.scan_tab.packet=None
+        self.scan_tab.thumbnails.clear();self.scan_tab.coverage.set_coverage(None)
         self.timer.stop()
         self.auto_capture_armed=False;self.capture_policy.reset()
         self.clear_scene_checkpoint()
@@ -590,15 +715,18 @@ class Studio(QMainWindow):
         self.message('Đã tạo phiên mới; dữ liệu phiên cũ vẫn được giữ. Kết nối camera để bắt đầu.')
 
     def open_session(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.open_session):return
         if self.processing():
             self.message('Dừng tối ưu hoặc chờ hoàn tất trước khi mở phiên khác.'); return
         path = QFileDialog.getExistingDirectory(self, 'Mở phiên RGB + pose', str(ROOT/'data/scans'))
-        if not path: return
+        if not path:self.scan_open_replay=False;return
         self.auto_capture_armed=False;self.capture_policy.reset()
         if self.session_directory is not None and Path(path).resolve()!=self.session_directory:self.clear_scene_checkpoint()
         try:
             records = read_json(Path(path)/'frames.json'); intrinsics = read_json(Path(path)/'intrinsics.json')
             if self.camera: self.timer.stop(); self.camera.stop(); self.camera = None
+            self.empty_active=False;self.empty_records=[];self.observed_frames=0;self.phase_observed={'empty':0,'object':0}
             self.frame = None; self.path.setText(path); self.records = records; self.intrinsics = intrinsics
             self.session_directory = Path(path).resolve(); self.path.setReadOnly(True)
             scene_model_path=Path(path)/'segmentation_model.json'
@@ -649,6 +777,8 @@ class Studio(QMainWindow):
                 if quality.get('status')=='needs_review':
                     result_text+=' Cần kiểm tra: '+' '.join(quality.get('reasons',[]))
             self.message(f'Đã mở {len(records)} ảnh. Tab 2 hiển thị mask đã lưu.'+scene_model_note+result_text)
+            if getattr(self,'scan_open_replay',False):
+                self.scan_open_replay=False;self.start_scan_replay(Path(path))
         except Exception as exc: self.message(str(exc))
 
     def clear_scene_checkpoint(self):
@@ -693,7 +823,7 @@ class Studio(QMainWindow):
                 if cached is not None:
                     mask,metadata = cached
                     issues = metadata.get('needs_review_reasons',[])
-                    method=('RGB-D đa góc' if metadata.get('method')=='own_RGBD_multiview_graphcut' else
+                    method=('Grounding DINO + SAM 2.1' if metadata.get('method')=='grounded_sam2' else 'RGB-D đa góc' if metadata.get('method')=='own_RGBD_multiview_graphcut' else
                         ('mạng học của phiên' if metadata.get('data_origin','').startswith('scene_specific') else
                         ('Transparent3DMaskNet' if metadata.get('method') in ('own_Transparent3DMaskNet', 'own_GlassMaskNet') else 'XLA')))
                     status = f'Mask đã lưu · {method} · chưa kiểm tra'+(' · '+'; '.join(issues) if issues else '')
@@ -707,10 +837,13 @@ class Studio(QMainWindow):
         except Exception as exc: self.message(str(exc))
 
     def segment_selected(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.segment_selected):return
         if self.processing(): return
         if not self.label_name: self.message('Chọn một view trong danh sách.'); return
         if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi phân đoạn lại.'); return
-        if self.annotation_config()['segmentation'].get('automatic_rgbd',False) and not self.checkpoint.text():
+        options=self.annotation_config()['segmentation']
+        if (options.get('automatic_rgbd',False) or options.get('backend')=='grounded_sam2') and not self.checkpoint.text():
             self.pause_capture();self.set_processing(True);self.progress.setValue(0)
             self.segmentation_worker=SegmentationThread(Path(self.path.text()),self.annotation_config(),
                 self.device.currentText(),None,selected_name=self.label_name)
@@ -731,6 +864,8 @@ class Studio(QMainWindow):
         except Exception as exc: self.message(str(exc))
 
     def segment_all(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.segment_all):return
         if self.processing(): return
         if not self.records: self.message('Chụp hoặc mở phiên ảnh trước khi phân đoạn.'); return
         if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi phân đoạn toàn bộ.'); return
@@ -760,6 +895,8 @@ class Studio(QMainWindow):
                        '100% là tiến trình, chưa xác nhận chất lượng. Có thể bấm Tái tạo sau khi kiểm tra mask; nhãn dự đoán không được tính là nhãn đã kiểm tra.')+mesh_note)
 
     def train_from_labels(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.train_from_labels):return
         if self.processing(): return
         if self.label_edited: self.message('Lưu nhãn đang sửa trước khi huấn luyện.');return
         labels_path=Path(self.path.text())/'labels.json'
@@ -790,9 +927,14 @@ class Studio(QMainWindow):
         directory = Path(self.path.text()); (directory/'labels').mkdir(exist_ok=True)
         write_image(str(directory/'labels'/f'{self.label_name}.png'), self.annotation.mask)
         labels = read_json(directory/'labels.json') if (directory/'labels.json').exists() else {}
+        origin = labels.get(self.label_name,{}) if labels.get(self.label_name,{}).get('source')=='manual' else prediction_index(directory).get(self.label_name,{})
         labels[self.label_name] = {'source': 'manual', 'path': f'labels/{self.label_name}.png',
                                   'human_reviewed': True, 'brush_edited': self.label_edited,
-                                  'pretrained_weights_used': False}
+                                  'pretrained_weights_used': bool(origin.get('pretrained_weights_used',False))}
+        if origin.get('pretrained_weights_used'):
+            labels[self.label_name]['annotation_assistance'] = origin.get('annotation_assistance') or {
+                'method': origin.get('method'), 'model_signature': origin.get('model_signature'),
+                'models': origin.get('models'), 'source_context_sha256': origin.get('context_sha256')}
         write_json(directory/'labels.json', labels)
         self.label_edited = False; self.refresh_annotation_states()
         self.annotation_status.setText(f'{self.label_name} · Nhãn đã kiểm tra')
@@ -804,6 +946,8 @@ class Studio(QMainWindow):
         if path: self.checkpoint.setText(path)
 
     def run_reconstruction(self):
+        if self.scan_engine is not None:
+            if self.defer_scan_stop(self.run_reconstruction):return
         if self.processing(): return
         if self.label_edited: self.message('Lưu nhãn đang chỉnh sửa trước khi tái tạo.'); return
         if len(self.records) < 3:
@@ -813,6 +957,7 @@ class Studio(QMainWindow):
         config['allow_estimated_poses'] = self.pose_mode.currentIndex() == 0
         config['workspace'].update(radius_m=self.radius.value()/100, height_m=self.height.value()/100)
         output = Path(self.path.text())/'reconstruction'
+        if output.exists() and any(output.iterdir()):output=Path(self.path.text())/('reconstruction_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
         self.worker = ReconstructionThread(Path(self.path.text()), config, self.device.currentText(), output, self.checkpoint.text() or None)
         self.worker.status.connect(lambda value, text: (self.progress.setValue(value), self.message(text)))
         self.worker.viewReady.connect(self.prediction_ready)
@@ -836,6 +981,9 @@ class Studio(QMainWindow):
             if worker is not None and worker.isRunning(): worker.requestInterruption()
 
     def closeEvent(self,event):
+        if self.scan_engine is not None and not self.scan_engine.is_alive():self.scan_engine=None;self.camera=None
+        if self.scan_engine is not None and self.scan_engine.is_alive():
+            self.scan_close_pending=True;self.request_scan_stop();event.ignore();return
         self.cancel()
         for worker in (self.worker,self.segmentation_worker,self.training_worker):
             if worker is not None and worker.isRunning() and not worker.wait(2500):

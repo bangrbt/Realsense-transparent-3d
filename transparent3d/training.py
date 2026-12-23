@@ -72,7 +72,7 @@ def build_training_dataset(training_scenes, validation_scenes, output):
     annotations = {}
     for name, image, mask, scene,annotation in rows:
         shutil.copy2(image, output/'color'/f'{name}.png'); shutil.copy2(mask, output/'labels'/f'{name}.png')
-        annotations[name] = dict(annotation,path=f'labels/{name}.png',origin_scene=str(scene),pretrained_weights_used=False)
+        annotations[name] = dict(annotation,path=f'labels/{name}.png',origin_scene=str(scene))
         background = scene/'background'/image.name
         # A global empty image is invalid after moving the camera.
         # Dataset assembly only copies explicitly paired per-view backgrounds.

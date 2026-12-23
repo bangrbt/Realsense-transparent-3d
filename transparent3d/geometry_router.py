@@ -86,11 +86,15 @@ def contour_surface(scene,training,mode='rank_trim',stabilize=False,policy=Routi
         step_mm=policy.fine_step_m*1000,bounds_m=[low.tolist(),high.tolist()],no_reference_or_GT=True)
 
 
-def reconstruct_routed(scene,config,device,directory,progress=None,cancelled=None,mode='auto',consensus_mode='rank_trim',contour_on=False):
+def reconstruct_routed(scene,config,device,directory,progress=None,cancelled=None,mode='auto',consensus_mode='rank_trim',contour_on=False,resolved_config=False):
     from transparent3d.reconstruction import reconstruct
     import open3d as o3d
     if mode not in ('auto','learned_sdf','contour_field','legacy'):raise ValueError('Unknown geometry mode')
     directory=Path(directory)
+    if resolved_config:
+        from transparent3d.quality import reconstruction_preflight
+        train,_=geometry_view_split(scene.views,config.holdout_stride)
+        reconstruction_preflight([scene.views[i].pose for i in train],config.max_azimuth_gap_deg,config.allow_incomplete_coverage)
     if (directory/'mesh.ply').exists() or (directory/'routing.json').exists():raise ValueError('Use a fresh reconstruction output')
     gate,_,_=inspect_support(scene,config.holdout_stride,cancelled=cancelled) if mode in ('auto','contour_field') else (dict(passed=False,reasons=['explicit_learned_sdf']),None,None)
     selected='contour_field' if mode=='contour_field' or (mode=='auto' and gate['passed']) else 'learned_sdf'
@@ -112,7 +116,7 @@ def reconstruct_routed(scene,config,device,directory,progress=None,cancelled=Non
     if not any(np.any(v.mask) for v in scene.views):
         decision.update(status='insufficient_evidence');write_json(directory/'routing.json',decision)
         raise ValueError('No observed foreground: cannot reconstruct a verified object')
-    if mode!='legacy':
+    if mode!='legacy' and not resolved_config:
         from transparent3d.config import FitConfig
         config=FitConfig.from_dict(dict(grid_resolution=32,fine_grid_resolution=48,image_size=96,fine_image_size=128,
             iterations=600,hull_initialization_steps=200,batch_views=2,workspace_bounds=True,auto_bounds=False,
@@ -125,17 +129,17 @@ def reconstruct_routed(scene,config,device,directory,progress=None,cancelled=Non
     return mesh,report
 
 
-def load_sensor_scene(path,out,checkpoint,config,device='cpu',masks_dir=None,allow_estimated=False):
+def load_sensor_scene(path,out,checkpoint,config,device='cpu',masks_dir=None,allow_estimated=False,pose_file=None,reviewed=False):
     """Never consult labels.json, manual masks, CAD, QC meshes or scene models."""
     from transparent3d.scene import read_json,intrinsics_matrix,Scene,View,write_image
     from transparent3d.geometry import validate_pose,workspace_roi
     from transparent3d.segmentation import LearnedSegmenter
     from transparent3d.zero_label import session_features
     path=Path(path);out=Path(out);intr=read_json(path/'intrinsics.json');K=intrinsics_matrix(intr)
-    records=read_json(path/'frames.json');w=read_json(path/'workspace.json') if (path/'workspace.json').exists() else config['workspace']
-    if masks_dir is not None and any('gt' in p.lower() or p.lower() in ('labels','ground_truth_masks') for p in Path(masks_dir).parts):
+    records=read_json(pose_file or path/'frames.json');w=read_json(path/'workspace.json') if (path/'workspace.json').exists() else config['workspace']
+    if masks_dir is not None and not reviewed and any('gt' in p.lower() or p.lower() in ('labels','ground_truth_masks') for p in Path(masks_dir).parts):
         raise ValueError('Only predicted masks may enter automatic reconstruction')
-    net=None if masks_dir else LearnedSegmenter(checkpoint,device,tta_mode='hflip')
+    net=None if masks_dir else LearnedSegmenter(checkpoint,device,tta_mode=config['segmentation'].get('tta_mode','hflip'))
     views=[];seen=set();frames=set()
     for i,row in enumerate(records):
         name=row['stem']
@@ -160,10 +164,19 @@ def load_sensor_scene(path,out,checkpoint,config,device='cpu',masks_dir=None,all
             mask,provenance=net.segment(image,roi,geometric=maps)
         if mask is None or mask.shape!=image.shape[:2]:raise ValueError('Predicted raster mismatch')
         write_image(out/'predicted_masks'/(name+'.png'),mask)
+        depth=None
+        if config.get('reconstruction',{}).get('allow_interior_depth',False):
+            scale=intr.get('depth_scale')
+            if scale is None or not np.isfinite(scale) or scale<=0:raise ValueError('Missing/invalid depth scale')
+            raster=cv2.imread(str(path/'depth_raw'/(name+'.png')),-1)
+            if raster is not None:
+                if raster.shape!=mask.shape:raise ValueError('Depth raster mismatch')
+                depth=raster.astype('f')*scale
         D=np.asarray(intr.get('coeffs',[0.]*5))
         if np.any(D):
             a,b=cv2.initUndistortRectifyMap(K,D,None,K,image.shape[1::-1],cv2.CV_32FC1)
             image=cv2.remap(image,a,b,cv2.INTER_LINEAR);mask=cv2.remap(mask,a,b,cv2.INTER_NEAREST)
-        views.append(View(name,image,mask,pose,provenance,pose_source=source,sequence_index=row.get('sequence_index',i),
-            geometry_holdout=row.get('geometry_holdout',i%5==4)))
+            if depth is not None:depth=cv2.remap(depth,a,b,cv2.INTER_NEAREST)
+        views.append(View(name,image,mask,pose,provenance,pose_source=source,sequence_index=row.get('sequence_index',i),depth_m=depth,
+            geometry_holdout=row.get('geometry_holdout',bool(config['reconstruction'].get('holdout_stride',5) and len(records)>=10 and row.get('sequence_index',i)%config['reconstruction'].get('holdout_stride',5)==config['reconstruction'].get('holdout_stride',5)-1))))
     return Scene(K,views,w['radius_m'],w['height_m'])

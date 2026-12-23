@@ -1,0 +1,41 @@
+# B-TOGE Canister regression on all existing RGB; labels/reference are score-only.
+base_config: geotrans.yaml
+ignore_manual_labels: true
+allow_estimated_poses: false
+segmentation:
+  geotrans:
+    adapter_checkpoint: null
+    allow_unvalidated_adapter: false
+    allow_cross_scene_adapter: false
+    apply_geometry_updates: false
+reconstruction:
+  iterations: 600
+  grid_resolution: 40
+  fine_grid_resolution: 64
+  image_size: 160
+  fine_image_size: 256
+  hidden_width: 128
+  batch_views: 3
+  frequency_bands: 4
+  hull_initialization_steps: 180
+  learning_rate: 0.0005
+  learning_rate_end_ratio: 0.2
+  gradient_clip_norm: 1.0
+  alpha_start: 1.2
+  alpha_end: 1.0
+  contour_weight: 0.05
+  edt_weight: 0.025
+  normal_weight: 0.03
+  support_plane_weight: 0.1
+  depth_weight: 0.0
+  optimise_estimated_poses: false
+  soft_hull_initialization: false
+  rgb_rim_constraints: false
+  refine_calibrated_contours: false
+  auto_bounds: true
+  workspace_bounds: true
+  focus_foreground: true
+  normalize_mask_loss: true
+  select_best_training: true
+  holdout_stride: 5
+  seed: 17

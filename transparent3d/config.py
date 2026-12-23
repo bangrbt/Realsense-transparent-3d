@@ -51,11 +51,15 @@ class FitConfig:
     select_best_training: bool = False
     normal_weight: float = 0.
     optimise_estimated_poses: bool = False
+    optimise_fiducial_poses: bool = False
+    pose_translation_limit_m: float = .03
+    pose_rotation_limit_deg: float = 3.
     pose_prior_weight: float = .02
     support_plane_weight: float = 0.
     depth_weight: float = 0.
     auto_bounds: bool = False
     hull_initialization_steps: int = 0
+    soft_hull_initialization: bool = False
     rgb_rim_constraints: bool = False
     learning_rate_end_ratio: float = 1.
     gradient_clip_norm: float = 0.
@@ -68,6 +72,12 @@ class FitConfig:
     refine_calibrated_contours: bool = False
 
     def validate(self):
+        if not isinstance(self.optimise_fiducial_poses, bool):
+            raise ValueError('optimise_fiducial_poses phải là true hoặc false.')
+        if not 0 < self.pose_translation_limit_m <= .05 or not 0 < self.pose_rotation_limit_deg <= 5:
+            raise ValueError('Giới hạn pose cần translation (0,0.05] mét và rotation (0,5] độ.')
+        if not isinstance(self.soft_hull_initialization, bool):
+            raise ValueError('soft_hull_initialization phải là true hoặc false.')
         if not isinstance(self.refine_calibrated_contours, bool):
             raise ValueError('refine_calibrated_contours phải là true hoặc false.')
         if not 6 <= self.grid_resolution <= 96 or not 1 <= self.iterations <= 20000:
@@ -87,7 +97,7 @@ class FitConfig:
             raise ValueError('Ảnh tinh phải lớn hơn ảnh thô và không quá 1024.')
         if not 0<self.refine_after_fraction<1 or not 1<=self.frequency_bands<=6 or not 32<=self.hidden_width<=256:
             raise ValueError('Tham số đa mức/MLP không hợp lệ.')
-        if self.optimise_estimated_poses and self.pose_prior_weight<=0:
+        if (self.optimise_estimated_poses or self.optimise_fiducial_poses) and self.pose_prior_weight<=0:
             raise ValueError('Hiệu chỉnh pose cần prior dương để giữ ràng buộc metric.')
         if not 0<=self.hull_initialization_steps<=3000:raise ValueError('Số bước khởi tạo hình học phải từ 0 đến 3000.')
         if not 0<self.learning_rate_end_ratio<=1 or self.gradient_clip_norm<0:
@@ -119,5 +129,6 @@ def select_device(name):
     if name not in ('cpu', 'cuda'):
         raise ValueError('Thiết bị phải là cpu hoặc cuda.')
     if name == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA chưa hoạt động. Chạy project.py doctor hoặc chọn --device cpu tường minh.')
+        from transparent3d.cuda_diagnostics import unavailable_message
+        raise RuntimeError(unavailable_message())
     return torch.device(name)

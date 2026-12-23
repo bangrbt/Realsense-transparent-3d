@@ -1,0 +1,39 @@
+# GeoTrans-SAM2: conservative executable baseline, not trained full paper model.
+base_config: foundation.yaml
+segmentation:
+  backend: geotrans_sam2
+  use_scene_model: false
+  geotrans:
+    # Real D455 regression showed degradation with unvalidated estimated poses.
+    # Compute proposals for review; opt in only in an isolated experiment.
+    apply_geometry_updates: false
+    max_rounds: 3
+    min_donors: 3
+    max_donors: 8
+    min_angle_deg: 8.0
+    feedback_size: 160
+    ray_samples: 64
+    occupancy_threshold: 0.85
+    occupancy_softness: 0.04
+    boundary_radius: 5
+    update_strength: 0.35
+    min_geometry_confidence: 0.75
+    min_gate_score: 0.50
+    max_changed_fraction: 0.10
+    min_edge_ratio: 0.80
+    stop_fraction: 0.001
+    min_feedback_iou: 0.80
+    calibration: null
+    adapter_checkpoint: null
+    allow_unvalidated_adapter: false
+reconstruction:
+  # Reuse the project's differentiable tetrahedral/SDF implementation.
+  # RGB-D background refines handheld poses; glass depth is not a surface prior.
+  depth_weight: 0.0
+  soft_hull_initialization: true
+  predicted_normal_weight: 0.0
+  rgb_rim_constraints: false
+  refine_calibrated_contours: false
+  optimise_estimated_poses: true
+auto_qc:
+  enabled: false

@@ -1,0 +1,10 @@
+# REVOKED: owner clarified that D455 masks were never actually reviewed.
+# Retained for provenance; load_adapter refuses the revoked checkpoint.
+# Use configs/geotrans.yaml until confirmed labels and a fresh run are available.
+base_config: geotrans.yaml
+segmentation:
+  geotrans:
+    adapter_checkpoint: outputs/experiments/geotrans_real_upgrade_20261223/adaptation/transparent3d_geotrans_crop_adapter.pt
+    allow_unvalidated_adapter: true
+    allow_cross_scene_adapter: false
+    apply_geometry_updates: false

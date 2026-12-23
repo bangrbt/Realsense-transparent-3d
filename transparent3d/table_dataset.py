@@ -43,7 +43,7 @@ def table_light_candidates(image,reference,roi):
             (structure<.015+.1*grad(y))&(grad(gain)<.025))
 
 
-def evidence(image,reference,roi,table,handheld=True,suppress_table_light=False):
+def evidence(image,reference,roi,table,handheld=True,suppress_table_light=False,return_maps=False):
     """Inputs are pinhole rasters. Fit H only from unoccupied tabletop."""
     if image.shape!=reference.shape or roi.shape!=image.shape[:2]:raise ValueError('Image coordinates differ')
     gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
@@ -122,6 +122,7 @@ def evidence(image,reference,roi,table,handheld=True,suppress_table_light=False)
               method='table_ORB_RANSAC_SSIM_gradient',independent_ground_truth=False,
               confident_pixel_fraction=confident,qc_accepted=True,unobserved_glass_interiors='ignored',planar_table_assumption=True)
     info.update(table_light_suppression=suppress_table_light,table_light_unknown_pixels=int(light.sum()))
+    if return_maps:return mask*255,confidence,info,dict(registration_valid=known,shadow_caustic_suspect=light)
     return mask*255,confidence,info
 
 
@@ -187,13 +188,14 @@ def session(source,reference,out,object_id,partition,table_box,box=None,fixed=Fa
             if ref.shape!=image.shape:raise ValueError('Reference size differs')
             rect,_,_=rectify(ref,roi,table,intr)
             try:
-                mask,conf,info=evidence(small,rect,region,plane,not fixed,suppress_table_light)
+                mask,conf,info,maps=evidence(small,rect,region,plane,not fixed,suppress_table_light,return_maps=True)
                 score=info['background_residual_p90']+info['registration_rms_px']*.02
-                if best is None or score<best[0]:best=(score,mask,conf,info,rp)
+                if best is None or score<best[0]:best=(score,mask,conf,info,rp,maps)
             except ValueError as exc:errors.append(str(exc))
         if best is None:
             failures[name]=sorted(set(errors));continue
-        _,mask,conf,info,rp=best
+        _,mask,conf,info,rp,maps=best
+        maps['confidence_known']=conf>=.6
         mask,conf=raw_maps(mask,conf,intr);mask[roi==0]=0
         info.update(reference=str(rp.resolve()),reference_sha256=digest(rp),coordinate_raster='original_RGB',
                     homography_coordinates='rectified_pinhole',mask_complete_silhouette_verified=False)
@@ -203,7 +205,12 @@ def session(source,reference,out,object_id,partition,table_box,box=None,fixed=Fa
                 (out/folder).mkdir(exist_ok=True)
                 shutil.copy2(original,out/folder/original.name)
         write_image(out/'masks'/(name+'.png'),mask)
-        np.savez_compressed(out/(name+'_confidence.npz'),confidence=conf)
+        maps={key:raw_maps(np.uint8(value),conf,intr)[0]>0 for key,value in maps.items()}
+        conf[~maps.pop('confidence_known')|~maps['registration_valid']|maps['shadow_caustic_suspect']]=0
+        known=(conf>=.6)&maps['registration_valid']&~maps['shadow_caustic_suspect']
+        maps.update(foreground=known&(mask>0),background=known&(mask==0),unknown=~known)
+        np.savez_compressed(out/(name+'_confidence.npz'),confidence=conf,**maps)
+        for key,value in maps.items():write_image(out/key/(name+'.png'),np.uint8(value)*255)
         write_image(out/'confidence'/(name+'.png'),np.uint8(np.clip(conf,0,1)*255))
         overlay=image.copy();colored=cv2.applyColorMap(np.uint8(np.clip(conf,0,1)*255),cv2.COLORMAP_VIRIDIS)
         overlay=cv2.addWeighted(overlay,.6,colored,.4,0)

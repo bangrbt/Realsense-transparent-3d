@@ -1,4 +1,4 @@
-"""Geometry/learning contracts and the no-pretrained-model dependency boundary."""
+"""Geometry/learning contracts and the isolated pretrained inference boundary."""
 import ast
 import copy
 import json
@@ -48,17 +48,25 @@ class CoreTests(unittest.TestCase):
         np.testing.assert_array_equal(vertices,np.asarray(mesh.vertices))
         with self.assertRaises(ValueError):height_metrics(mesh,0.)
 
-    def test_active_source_never_imports_model_zoo_or_downloads_weights(self):
+    def test_foundation_adapter_is_isolated_and_never_downloads_during_inference(self):
         forbidden = {'transformers', 'torchvision', 'timm', 'nvdiffrast', 'huggingface_hub', 'src'}
         for source in (ROOT/'transparent3d').glob('*.py'):
+            allowed={'transformers'} if source.name=='foundation_segmentation.py' else set()
             tree = ast.parse(source.read_text())
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    self.assertFalse({n.name.split('.')[0] for n in node.names} & forbidden, source.name)
+                    self.assertFalse({n.name.split('.')[0] for n in node.names} & (forbidden-allowed), source.name)
                 if isinstance(node, ast.ImportFrom):
-                    self.assertNotIn((node.module or '').split('.')[0], forbidden, source.name)
+                    self.assertNotIn((node.module or '').split('.')[0], forbidden-allowed, source.name)
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    self.assertNotEqual(node.func.attr, 'from_pretrained', source.name)
+                    self.assertNotIn(node.func.attr, ('hf_hub_download','snapshot_download','load_state_dict_from_url'), source.name)
+                    if node.func.attr=='from_pretrained':
+                        self.assertEqual(source.name,'foundation_segmentation.py')
+                        options={k.arg:k.value for k in node.keywords}
+                        self.assertIsInstance(options.get('local_files_only'),ast.Constant)
+                        self.assertIs(options['local_files_only'].value,True)
+                        if 'trust_remote_code' in options:
+                            self.assertIs(options['trust_remote_code'].value,False)
         self.assertFalse((ROOT/'src').exists())
 
     def test_marching_tetrahedra_is_watertight_and_has_shared_edge_gradients(self):

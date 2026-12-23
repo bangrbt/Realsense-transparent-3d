@@ -1,14 +1,21 @@
 # Hướng dẫn đầy đủ Transparent3D
 
+Tab 1 live/replay cập nhật: [Live RGB-D scanning và coverage](live_scan_tab1.md). Ba tab giữ nguyên thứ tự; viewer 3D tích hợp trong Tab 1.
+
+**Cập nhật phân đoạn 23/12/2026:** chủ dự án cho phép mô hình pretrained và yêu cầu giữ mạng tự viết. Đã bổ sung nhánh Grounding DINO Tiny + SAM 2.1 Large chạy cục bộ, crop chi tiết và kiểm tra đề xuất/mask. Sau khi setup, launcher Studio chọn cấu hình mới; cấu hình dự án cũ và checkpoint riêng vẫn dùng được. [Cài đặt, chạy và giới hạn](foundation_segmentation.md). Các mô tả “không dùng pretrained” trong kết quả lịch sử bên dưới chỉ áp dụng lượt thử cũ.
+
+> Cập nhật pilot 22/12/2026: CLI và Tab 3 dùng `reconstruction_service`; baseline chung là learned SDF, auto-router opt-in. YAML/CLI được giữ đúng, không tự ghi đè lịch tối ưu. Hướng dẫn capture 52 góc, metadata/unknown/QC và R0–R3 hiện hành: [glass01_pilot.md](glass01_pilot.md). Các ví dụ cũ dùng ba vòng/72 góc và số liệu lịch sử bên dưới không phải kết quả pilot mới.
+
+
 Các lệnh bên dưới chạy từ thư mục gốc dự án. Xem [bắt đầu nhanh](../README.md) và [cấu trúc thư mục](WORKSPACE.md).
 
 **Luồng cầm tay cập nhật 19/12/2026:** xem [D455 không nhãn tay](ZERO_LABEL.md) để chạy MaskNet đa nhiệm, BA nền, Auto-QC và đánh giá GT. Mặc định hiện không dùng GrabCut; depth trong vật không tham gia ràng buộc bề mặt (`allow_interior_depth: false`). Các mô tả/số đo GrabCut và depth đa góc bên dưới ghi nhận nhánh thí nghiệm cũ, có thể bật tường minh để đối chiếu. Mô hình thử tổng hợp chưa xác nhận tổng quát trên mọi vật thật.
 
 **Tình trạng dữ liệu ngày 14/12/2026:** các bản tải TransCG/ClearGrasp, dữ liệu đã nhập, checkpoint pilot học từ dữ liệu công khai và đầu ra thử nghiệm liên quan đã được xóa theo yêu cầu chủ dự án. Số liệu bên dưới là ghi chép lịch sử, không có nghĩa các tệp kết quả còn trên máy. Các lệnh tải/nhập dữ liệu chỉ mô tả phương pháp và không được tự thực hiện lại khi chưa có yêu cầu mới rõ ràng. Dữ liệu D455 tự thu, dữ liệu tự sinh và mô hình của các phiên riêng được giữ lại.
 
-Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM. **Vật đặt cố định trên bàn, camera di chuyển quanh vật. Không dùng ArUco, không dùng mạng hoặc trọng số huấn luyện sẵn.** Hiện hỗ trợ D455 cầm tay; đã chuẩn bị nguồn pose tay–mắt cho UR3. Phần mềm xử lý nhiều hình dạng; độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
+Tái tạo vật trong suốt từ **silhouette RGB đa góc, tư thế camera và các mẫu depth được kiểm tra đa góc**, phát triển theo TORM và hướng GeoTrans-SAM2. **Vật đặt cố định trên bàn, camera di chuyển quanh vật.** Ngày 23/12/2026 chủ dự án cho phép linh động dùng ArUco/ChArUco; hiện có [profile pose bảng ArUco và quy trình GeoTrans](GEOTRANS_SAM2.md#12-pose-bảng-aruco-tùy-chọn). Giữ nhánh D455 tracking nền và nguồn pose tay–mắt UR3. Độ chính xác cho vật bất kỳ vẫn cần kiểm chứng.
 
-Đây là đồ án môn **Xử lý ảnh và Thị giác robot**. Trọng tâm là giải thích và kiểm chứng từng bước xử lý ảnh, hình học camera, hệ tọa độ và nguồn pose. Chỉ giữ mô hình tự triển khai và trọng số do dự án tự huấn luyện: Transparent3DMaskNet học từ khởi tạo ngẫu nhiên; Transparent3DSDF được tối ưu riêng cho từng cảnh. Không tải hoặc tích hợp mô hình/trọng số huấn luyện sẵn từ bên ngoài. Dữ liệu công khai phục vụ huấn luyện và đánh giá được ghi nguồn riêng, không phải mô hình tải sẵn.
+Đây là đồ án môn **Xử lý ảnh và Thị giác robot**. Trọng tâm là giải thích và kiểm chứng từng bước xử lý ảnh, hình học camera, hệ tọa độ và nguồn pose. Transparent3DMaskNet học từ khởi tạo ngẫu nhiên; Transparent3DSDF được tối ưu riêng cho từng cảnh. Nhánh pretrained lưu riêng nguồn, phiên bản và SHA-256, không ghi đè hai mạng của dự án. Nhãn có người xác nhận mới được dùng như nhãn đã duyệt; sự hỗ trợ của pretrained được ghi trong nguồn gốc nhãn.
 
 ```mermaid
 flowchart LR

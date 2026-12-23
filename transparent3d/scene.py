@@ -27,6 +27,8 @@ class View:
     boundary: np.ndarray | None = None
     feature_confidence: np.ndarray | None = None
     geometry_holdout: bool | None = None  # Immutable split carried through QC/rejections.
+    segmentation_probability: np.ndarray | None = None
+    probability_valid_mask: np.ndarray | None = None
 
 
 @dataclass
@@ -86,7 +88,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     frame_ids = {r.get('pose_frame_id') for r in records if r.get('pose_valid') and r.get('pose_frame_id')}
     if len(frame_ids) > 1:
         raise ValueError('Các view thuộc nhiều hệ tọa độ. Đổi pose về một world frame trước khi ghép.')
-    labels = read_json(directory/'labels.json') if (directory/'labels.json').is_file() else {}
+    labels = (read_json(directory/'labels.json') if (directory/'labels.json').is_file() else {}) if not config.get('ignore_manual_labels',False) else {}
     radius = float(config['workspace']['radius_m']); height = float(config['workspace']['height_m'])
     # New captures can record tighter calibrated workspace dimensions explicitly.
     if (directory/'workspace.json').is_file():
@@ -97,6 +99,13 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     from transparent3d.contour_support import ContourSupport
     support=ContourSupport(directory,checkpoint,records,config.get('reconstruction',{}).get('holdout_stride',5))
     model_digest = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None
+    external_session = None
+    from transparent3d.foundation_segmentation import enabled
+    if masks_dir is None and enabled(config['segmentation'], checkpoint) and any(
+            labels.get(r['stem'], {}).get('source') != 'manual' for r in records):
+        from transparent3d.annotations import AnnotationSession
+        external_session = AnnotationSession(directory, config, checkpoint, device, pose_file)
+        model_digest = external_session.model_digest
     voter = None
     if masks_dir is None and predictor is not None and getattr(predictor,"multiview",False):
         from transparent3d.edge_consensus import SessionHull
@@ -105,7 +114,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
     views = []; rejected = {}
     plane_reference=None;reference_checked=False
     selector=None
-    if masks_dir is None and checkpoint is None and any(
+    if masks_dir is None and checkpoint is None and external_session is None and any(
             r.get('pose_valid') and labels.get(r['stem'],{}).get('source')!='manual' for r in records):
         from transparent3d.automatic_rgbd import build_selector
         selector=build_selector(directory,records,K,intrinsics,{'radius_m':radius,'height_m':height},config,device)
@@ -138,7 +147,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if not background_path.is_file() and pose_source == 'synthetic_ground_truth': background_path = directory/'background.png'
         background = cv2.imread(str(background_path)) if background_path.is_file() else None
         background_valid=None
-        if (selector is None and background is None and checkpoint is None and masks_dir is None and not (name in labels and labels[name].get('source')=='manual')
+        if (selector is None and external_session is None and background is None and checkpoint is None and masks_dir is None and not (name in labels and labels[name].get('source')=='manual')
                 and config['segmentation'].get('projected_background',False)):
             from transparent3d.background import build_background
             if not reference_checked:
@@ -166,6 +175,8 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             provenance = dict(labels[name], method='user_reviewed_manual_label')
         elif cached is not None:
             mask,provenance = cached
+        elif external_session is not None:
+            mask,provenance = external_session.predict(record)
         elif selector is not None:
             mask=selector.masks[name].copy();mask[roi==0]=0
             provenance=dict(selector.metadata[name],source='automatic_prediction',human_reviewed=False)
@@ -200,16 +211,27 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
         if config.get('reconstruction',{}).get('depth_weight',0)>0 and (directory/'depth_raw'/f'{name}.png').is_file():
             depth=cv2.imread(str(directory/'depth_raw'/f'{name}.png'),-1)
             if depth is None or depth.shape!=mask.shape:raise ValueError(f'Depth {name} không khớp RGB.')
-            depth=depth.astype(np.float32)*float(intrinsics.get('depth_scale',.001))
+            scale=intrinsics.get('depth_scale')
+            if scale is None or not np.isfinite(scale) or scale<=0:raise ValueError('Depth scale missing/invalid; cannot use depth constraints.')
+            depth=depth.astype(np.float32)*float(scale)
         distortion = np.asarray(intrinsics.get('coeffs', [0.]*5), np.float64)
         if np.any(distortion):
             h, w = mask.shape
-            mx, my = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_32FC1)
+            if config['segmentation'].get('backend') == 'geotrans_sam2':
+                from transparent3d.geotrans_geometry import camera_pixels
+                yy, xx = np.mgrid[:h, :w]
+                rays = np.stack(((xx-K[0, 2])/K[0, 0], (yy-K[1, 2])/K[1, 1], np.ones((h, w))), -1)
+                pixels = camera_pixels(rays.reshape(-1, 3), K, distortion,
+                                       intrinsics.get('distortion_model', 'brown_conrady')).reshape(h, w, 2)
+                mx, my = pixels[:, :, 0].astype(np.float32), pixels[:, :, 1].astype(np.float32)
+            else:
+                mx, my = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_32FC1)
             mask = cv2.remap(mask, mx, my, cv2.INTER_NEAREST)
             image = cv2.remap(image, mx, my, cv2.INTER_LINEAR)
             if depth is not None:depth=cv2.remap(depth,mx,my,cv2.INTER_NEAREST)
             for key,array in auxiliary.items():
                 auxiliary[key]=(np.stack([cv2.remap(c,mx,my,cv2.INTER_LINEAR) for c in array]) if array.ndim==3 else cv2.remap(array,mx,my,cv2.INTER_LINEAR))
+            roi = cv2.remap(roi, mx, my, cv2.INTER_NEAREST)
         if mask.sum() < config['segmentation'].get('min_area', 100):
             rejected[name] = 'Mask quá nhỏ; kiểm tra ảnh đặc trưng hoặc gán nhãn thủ công'; continue
         partial=any(np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1]))
@@ -224,7 +246,9 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             locked_split=record.get('sequence_index',sequence_index)%stride==stride-1
         views.append(View(name, image, mask, pose, provenance, pose_source, record.get('pose_quality',{}),record.get('sequence_index',sequence_index),depth,
                           normal=auxiliary.get('normal'),boundary=auxiliary.get('boundary'),feature_confidence=auxiliary.get('confidence'),
-                          geometry_holdout=locked_split))
+                          geometry_holdout=locked_split,
+                          segmentation_probability=auxiliary.get('probability'),
+                          probability_valid_mask=np.uint8(roi > 0) if 'probability' in auxiliary else None))
     if artifacts:
         write_json(Path(artifacts)/'input_rejections.json', rejected)
     if len(views) < 3:

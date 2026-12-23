@@ -187,15 +187,20 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
     center_t = torch.tensor(center, device=device)
     scale_t=torch.as_tensor(scale,device=device,dtype=torch.float32)
-    from transparent3d.initialization import initialize_hull
-    initialization=initialize_hull(model,grid,scene,training,center_t,scale_t,config.hull_initialization_steps,
+    if config.soft_hull_initialization:
+        from transparent3d.geotrans_initialization import initialize_soft_hull as initialize
+    else:
+        from transparent3d.initialization import initialize_hull as initialize
+    initialization=initialize(model,grid,scene,training,center_t,scale_t,config.hull_initialization_steps,
         config.seed,cancelled,progress=lambda i,n:progress(0,config.iterations,0.) if progress else None)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     pose_model=None;pose_optimizer=None;best_pose_state=None
     eligible_poses=all(v.pose_source in ('rgbd_background_estimated','rgbd_background_pose_graph_estimated') for v in scene.views)
-    if config.optimise_estimated_poses and eligible_poses:
+    eligible_fiducial=all(v.pose_source=='fiducial_board_estimated' for v in scene.views)
+    if (config.optimise_estimated_poses and eligible_poses) or (config.optimise_fiducial_poses and eligible_fiducial):
         from transparent3d.pose_optimization import PoseCorrections
         pose_model=PoseCorrections(np.array([v.pose for v in scene.views]),device,
+            translation_limit=config.pose_translation_limit_m,rotation_limit_deg=config.pose_rotation_limit_deg,
             lock_support_plane=bool(scene.pose_refinement.get('support_plane_constraints') and scene.pose_refinement.get('accepted')))
         pose_optimizer=torch.optim.Adam(pose_model.parameters(),lr=.003)
     rng = np.random.default_rng(config.seed)

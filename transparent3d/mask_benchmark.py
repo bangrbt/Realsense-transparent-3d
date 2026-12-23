@@ -28,6 +28,8 @@ def metrics(pred, truth, opaque=None, valid=None):
         raise ValueError('Score in the same pixel coordinates')
     domain=np.ones_like(t) if valid is None else np.asarray(valid,dtype=bool)
     if domain.shape!=t.shape or not domain.any():raise ValueError('Empty or invalid scoring domain')
+    domain &= np.asarray(truth)>=0
+    if not domain.any():raise ValueError('No known scoring pixels')
     original_p,original_t=p.copy(),t.copy()
     p,t=p&domain,t&domain
     def rate(a, b):
@@ -37,8 +39,10 @@ def metrics(pred, truth, opaque=None, valid=None):
                   glass_fn=rate(~p, t), background_fp=rate(p, ~t & domain),
                   background_fp_pct=None if not (~t&domain).any() else 100*rate(p,~t&domain),
                   opaque_fp=None if opaque is None else rate(p, (opaque > 0) & ~t & domain))
+    result['dice']=float(2*(p&t).sum()/max(1,p.sum()+t.sum())) if (p|t).any() else 1.
+    result['unknown_coverage']=float((~domain).mean())
     a,b=edge(original_p),edge(original_t)
-    if valid is not None:
+    if valid is not None or np.any(~domain):
         supported=cv2.erode(np.uint8(domain),np.ones((9,9),np.uint8),borderValue=1)>0
         a,b=a&supported,b&supported
     def distance(x):

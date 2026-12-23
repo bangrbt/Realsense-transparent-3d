@@ -37,6 +37,15 @@ class SceneTrainingTests(unittest.TestCase):
         self.assertEqual([e['name'] for e in reviewed_examples(self.root)],['2','3','4','5'])
         with self.assertRaises(ValueError): train_scene_mask(self.root,'cpu',steps=50,image_size=64,batch_size=2)
 
+    def test_reviewed_assisted_label_keeps_its_origin_for_own_training(self):
+        labels=read_json(self.root/'labels.json')
+        labels['0'].update(pretrained_weights_used=True,annotation_assistance={'method':'grounded_sam2','model_signature':'pinned'})
+        write_json(self.root/'labels.json',labels)
+        examples=reviewed_examples(self.root)
+        self.assertTrue(examples[0]['annotation_pretrained_assistance'])
+        self.assertEqual(examples[0]['annotation_assistance']['model_signature'],'pinned')
+        self.assertFalse(examples[1]['annotation_pretrained_assistance'])
+
     def test_augmentations_transform_image_and_mask_together(self):
         example=reviewed_examples(self.root)[0]
         x,y=augmented_example(example,64,np.random.default_rng(8))

@@ -158,6 +158,32 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(record['source'], 'manual'); self.assertTrue(record['human_reviewed'])
         self.assertFalse(record['pretrained_weights_used']); self.assertTrue((self.root/record['path']).is_file())
 
+    def test_reviewed_pretrained_prediction_keeps_assistance_origin_when_saved_again(self):
+        self.window.label_name='0000'
+        image=np.zeros((40,50,3),np.uint8);mask=np.zeros((40,50),np.uint8);mask[8:30,12:35]=255
+        self.window.annotation.set_image(image,mask)
+        write_json(self.root/'predictions.json',{'0000':{'method':'grounded_sam2','pretrained_weights_used':True,
+            'model_signature':'asset-key','models':{'segmenter':{'revision':'pinned'}},'context_sha256':'context'}})
+        self.window.save_label()
+        first=read_json(self.root/'labels.json')['0000']
+        self.assertTrue(first['human_reviewed']);self.assertTrue(first['pretrained_weights_used'])
+        self.assertEqual(first['annotation_assistance']['model_signature'],'asset-key')
+        self.window.label_edited=True;self.window.save_label()
+        second=read_json(self.root/'labels.json')['0000']
+        self.assertEqual(second['annotation_assistance'],first['annotation_assistance'])
+
+    def test_foundation_worker_uses_images_without_requiring_pose_refinement(self):
+        from unittest.mock import patch
+        from tests.test_foundation_segmentation import FakeFoundation
+        self.prepare_annotation_session()
+        self.window.config['segmentation'].update(backend='grounded_sam2',foundation={'text_prompt':'glass.'})
+        with patch('transparent3d.foundation_segmentation.FoundationSegmenter',FakeFoundation),patch(
+                'transparent3d.pose_refinement.prepare_scene_poses',side_effect=AssertionError('2D needs no BA')):
+            self.window.segment_all();self.wait_for_segmentation()
+        self.assertIn('Grounding DINO + SAM 2.1',self.window.annotation_status.text())
+        self.assertEqual(self.window.tabs.count(),3)
+        self.assertIsNotNone(self.window.annotation.mask)
+
     def test_browsing_saved_rgbd_masks_never_builds_a_model_in_the_gui_thread(self):
         from unittest.mock import patch
         from test_annotations import annotation_fixture

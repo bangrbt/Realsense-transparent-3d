@@ -8,7 +8,10 @@ import numpy as np
 
 
 def resolve_mask_checkpoint(directory,checkpoint,options):
-    if checkpoint: return str(checkpoint)
+    from transparent3d.model_review import reject_revoked_checkpoint
+    if checkpoint:
+        reject_revoked_checkpoint(checkpoint)
+        return str(checkpoint)
     directory=Path(directory);manifest=directory/'segmentation_model.json'
     if options.get('use_scene_model',True) and manifest.is_file():
         data=json.loads(manifest.read_text(encoding='utf-8'))
@@ -16,7 +19,12 @@ def resolve_mask_checkpoint(directory,checkpoint,options):
         path=directory/data['checkpoint']
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=data.get('sha256'):
             raise ValueError('Model của phiên bị thiếu hoặc đã đổi. Huấn luyện lại hoặc bỏ chọn dùng mạng của phiên.')
+        reject_revoked_checkpoint(path)
         return str(path)
+    # Explicit project checkpoints and opted-in scene models retain priority.
+    # The external branch must not accidentally resolve to the own default file.
+    if options.get('backend') in ('grounded_sam2', 'geotrans_sam2'):
+        return None
     automatic=options.get('automatic_checkpoint')
     if automatic:
         from transparent3d.config import ROOT
@@ -31,6 +39,7 @@ def resolve_mask_checkpoint(directory,checkpoint,options):
             if (independent and metadata.get('test_used_for_model_selection') is False
                 and metadata.get('public_validation_iou',0)>=options.get('automatic_model_min_iou',.8)
                 and metadata.get('checkpoint_sha256')==hashlib.sha256(candidate.read_bytes()).hexdigest()):
+                reject_revoked_checkpoint(candidate)
                 return str(candidate)
     return None
 

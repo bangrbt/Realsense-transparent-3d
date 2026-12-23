@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def parser():
-    p = argparse.ArgumentParser(description='Transparent 3D · Tự xây mô hình · Không dùng mạng/trọng số tải sẵn')
+    p = argparse.ArgumentParser(description='Transparent3D · RGB-D đa góc · Mạng tự huấn luyện và phân đoạn pretrained tùy chọn')
     sub = p.add_subparsers(dest='command', required=True)
     setup = sub.add_parser('setup', help='Cài thư viện nền tảng; không tải mô hình')
     doctor = sub.add_parser('doctor', help='Kiểm tra CUDA và gradient renderer tự viết')
@@ -58,7 +58,7 @@ def parser():
     reconstruct = sub.add_parser('reconstruct', help='Tự học Transparent3DSDF từ RGB/mask và pose đã hiệu chuẩn')
     reconstruct.add_argument('scene', type=Path); reconstruct.add_argument('--out', type=Path, required=True)
     reconstruct.add_argument('--masks-dir', type=Path); reconstruct.add_argument('--mask-model', type=Path)
-    reconstruct.add_argument('--geometry-mode',choices=['auto','learned_sdf','contour_field','legacy'],default='auto')
+    reconstruct.add_argument('--geometry-mode',choices=['auto','learned_sdf','contour_field','legacy'],default=None)
     reconstruct.add_argument('--consensus-mode',choices=['rank_trim','sector_agreement'],default='rank_trim')
     reconstruct.add_argument('--contour-on',action='store_true',help='Opt-in legacy round-slice stabilization')
     reconstruct.add_argument('--qc-mesh',type=Path,help='Mesh coarse để Auto-QC trước tối ưu cuối')
@@ -97,6 +97,8 @@ def parser():
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     from transparent3d.zero_label_cli import register_commands
     register_commands(sub,ROOT)
+    from transparent3d.geotrans_cli import register_commands as register_geotrans
+    register_geotrans(sub)
     return p
 
 
@@ -112,6 +114,11 @@ def main(argv=None):
         from transparent3d.config import load_config, FitConfig, select_device
         from transparent3d.scene import write_json,read_json
         config = load_config(args.config)
+        if args.command in ('geotrans-segment', 'geotrans-calibrate', 'geotrans-evaluate', 'board-poses', 'geotrans-train', 'geotrans-video'):
+            from transparent3d.geotrans_cli import run_command as run_geotrans
+            report = run_geotrans(args, config)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if not report.get('failed') and not report.get('cancelled') else 1
         from transparent3d.zero_label_cli import COMMANDS,run_command
         if args.command in COMMANDS:
             report=run_command(args,config)
@@ -165,7 +172,10 @@ def main(argv=None):
             print(json.dumps(result,indent=2));return 0
         if args.command == 'doctor':
             import torch
+            from transparent3d.cuda_diagnostics import diagnose_cuda
             from transparent3d.rendering import soft_silhouette
+            cuda_report = diagnose_cuda()
+            write_json(ROOT/'outputs/diagnostics/cuda_diagnostics.json', cuda_report)
             device = select_device(device_name)
             x = torch.randn(32, 32, device=device); value = x@x
             vertices = torch.tensor([[-.1, -.1, 1.], [.1, -.1, 1.], [0., .15, 1.]], device=device, requires_grad=True)
@@ -177,6 +187,7 @@ def main(argv=None):
             report = {'device': str(device), 'torch': torch.__version__, 'pretrained_weights_used': False,
                       'renderer': 'own_PyTorch', 'gradient_ok': valid,
                       'gpu': torch.cuda.get_device_name(0) if device.type == 'cuda' else None}
+            report['cuda_diagnostics'] = cuda_report
             if args.camera:
                 from transparent3d.camera import devices
                 report['cameras'] = devices()
@@ -239,53 +250,21 @@ def main(argv=None):
             config['reconstruction']=options.copy()  # Shared proposal uses exactly the same held-out split.
             select_device(device_name)
             if args.command=='reconstruct':
-                from transparent3d.geometry_router import load_sensor_scene,reconstruct_routed
-                if args.out.exists():raise ValueError('Use a fresh reconstruction output; existing files are never overwritten')
-                if args.scene.resolve()==args.out.resolve() or args.scene.resolve() in args.out.resolve().parents:
-                    raise ValueError('Keep reconstruction output outside the original scan')
-                if args.qc_mesh or args.refine_background_poses:
-                    raise ValueError('Safe router consumes sensor poses/predictions only; run pose estimation separately')
-                scene=load_sensor_scene(args.scene,args.out,args.mask_model or ROOT/'models/transparent3d_mask_multitask.pt',
-                    config,device_name,args.masks_dir,args.allow_estimated_poses)
-                captured={row['stem']:row for row in read_json(args.scene/'frames.json')}
-                for view in scene.views:
-                    if 'geometry_holdout' not in captured[view.name]:
-                        stride=options.get('holdout_stride',5)
-                        view.geometry_holdout=bool(stride and len(captured)>=10 and view.sequence_index%stride==stride-1)
-                if args.masks_dir:
-                    from transparent3d.table_dataset import apply_pseudo_confidence
-                    apply_pseudo_confidence(scene,args.masks_dir,read_json(args.scene/'intrinsics.json'))
-                _,report=reconstruct_routed(scene,FitConfig.from_dict(options),device_name,args.out,
-                    progress=lambda i,n,q:print(f'{i}/{n} {q:.3f}',flush=True),mode=args.geometry_mode,
-                    consensus_mode=args.consensus_mode,contour_on=args.contour_on)
-                print(json.dumps(report['routing'],indent=2));return 0
-            if args.command == 'demo':
-                from transparent3d.synthetic import create_scene
-                path = create_scene(args.out/'input')
-                masks = path/'ground_truth_masks' if args.gt_masks else None; checkpoint = None
-            else:
-                path, masks, checkpoint = args.scene, args.masks_dir, args.mask_model
-                if args.qc_mesh:config.setdefault('auto_qc',{}).update(enabled=True,mesh=str(args.qc_mesh))
-                if args.allow_estimated_poses: config['allow_estimated_poses'] = True
-                if args.refine_background_poses:
-                    if masks is not None:raise ValueError('Hiệu chỉnh pose cần nhãn của phiên; không kết hợp --masks-dir vì có thể lấy nhầm nền.')
-                    config.setdefault('pose_refinement',{})['enabled']=True
-            from transparent3d.pose_refinement import prepare_scene_poses
-            pose_file,_=prepare_scene_poses(path,args.out/'pose_refinement',config,checkpoint,
-                progress=lambda i,n,phase:print(f'Pose {phase}: {i}/{n}',flush=True))
-            if args.command=='reconstruct' and masks is None:
-                from transparent3d.annotations import predict_session
-                predict_session(path,config,checkpoint,device_name,pose_file=pose_file,
-                    progress=lambda i,n,name:print(f'Phân đoạn {i}/{n}',flush=True))
-            scene = load_scene(path, config, masks, checkpoint, device_name, args.out,pose_file=pose_file)
-            if args.command=='reconstruct':
-                from transparent3d.geometry_router import reconstruct_routed
-                mesh, report = reconstruct_routed(scene,FitConfig.from_dict(options),device_name,args.out,
-                    progress=lambda step,total,score:print(f'{step}/{total} · training IoU {score:.3f}',flush=True),
-                    mode=args.geometry_mode,consensus_mode=args.consensus_mode,contour_on=args.contour_on)
-            else:
-                mesh, report = reconstruct(scene, FitConfig.from_dict(options), device_name, args.out,
-                    progress=lambda step,total,score: print(f'{step}/{total} · training IoU {score:.3f}',flush=True))
+                from transparent3d.reconstruction_service import run_reconstruction
+                if args.qc_mesh:raise ValueError('Reference/QC mesh is evaluation only; do not pass it to baseline fitting.')
+                config['allow_estimated_poses']=args.allow_estimated_poses or config.get('allow_estimated_poses',False)
+                if args.refine_background_poses:config.setdefault('pose_refinement',{})['enabled']=True
+                _,report=run_reconstruction(args.scene,config,device_name,args.out,args.mask_model,
+                    masks_dir=args.masks_dir,mode=args.geometry_mode,consensus_mode=args.consensus_mode,
+                    contour_on=args.contour_on,progress=lambda i,n,q:print(f'{i}/{n} {q:.3f}',flush=True))
+                print(json.dumps(report.get('service',{}),indent=2));return 0
+            # Synthetic demonstration only; real scenes return through the shared service above.
+            from transparent3d.synthetic import create_scene
+            path=create_scene(args.out/'input')
+            masks=path/'ground_truth_masks' if args.gt_masks else None
+            scene=load_scene(path,config,masks,None,device_name,args.out)
+            mesh,report=reconstruct(scene,FitConfig.from_dict(options),device_name,args.out,
+                progress=lambda i,n,q:print(f'{i}/{n} · training IoU {q:.3f}',flush=True))
             if args.command == 'demo':
                 import open3d as o3d
                 from transparent3d.evaluation import surface_metrics

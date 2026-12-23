@@ -1,0 +1,12 @@
+{
+  "format": "transparent3d-glass-pilot-plan-v1",
+  "status": "planned_not_captured",
+  "splits": {
+    "train": ["glass01", "glass02", "glass03", "glass04"],
+    "val": ["glass05", "glass06"],
+    "blind": ["glass07", "glass08"]
+  },
+  "sessions": [],
+  "pseudo_labels_are_ground_truth": false,
+  "blind_used_for_selection": false
+}

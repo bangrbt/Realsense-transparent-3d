@@ -34,7 +34,9 @@ def reviewed_examples(directory):
             continue
         seen[image_hash]=label_hash
         examples.append({'name':name,'image':image,'mask':mask,'bounds':(x0,y0,x1,y1),
-                         'image_sha256':image_hash,'label_sha256':label_hash})
+                         'image_sha256':image_hash,'label_sha256':label_hash,
+                         'annotation_assistance':entry.get('annotation_assistance'),
+                         'annotation_pretrained_assistance':bool(entry.get('pretrained_weights_used',False))})
     return examples
 
 
@@ -144,7 +146,8 @@ def train_scene_mask(directory,device_name='cuda',steps=800,image_size=192,batch
             'validation_recall':float(np.mean([r['recall'] for r in best_rows])),'per_view_validation':best_rows,
             'steps':steps,'image_size':image_size,'batch_size':batch_size,'seed':seed,'history':history,
             'topology_prior':model.topology_prior,
-            'sources':[{k:e[k] for k in ('name','image_sha256','label_sha256')} for e in examples]}
+            'annotation_pretrained_assistance':any(e.get('annotation_pretrained_assistance',False) for e in examples),
+            'sources':[{k:e[k] for k in ('name','image_sha256','label_sha256','annotation_assistance','annotation_pretrained_assistance')} for e in examples]}
     accepted=best>=.80 and report['validation_precision']>=.90 and report['validation_recall']>=.85
     report['registered']=accepted
     torch.save({'format':Transparent3DMaskNet.format_name,'state_dict':best_state,'image_size':image_size,

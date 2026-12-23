@@ -1,0 +1,49 @@
+base_config: default.yaml
+# A capture plan, not a mandatory shape or a measured accuracy claim.
+allow_estimated_poses: true
+camera:
+  warmup_frames: 240
+  lock_color_controls: true
+  lock_depth_controls: true
+  emitter: 1
+  spatial_depth_filter: false
+capture_identity:
+  object_id: glass01
+  scene_id: glass01_scene01
+  background_id: table01
+  lighting_id: light01
+capture:
+  paired_empty_pass: true
+  max_views: 80
+  elevation_reference: table_origin
+  elevation_levels_deg: [15, 37.5, 62.5, 80]
+  elevation_ranges_deg: [[10, 20], [30, 45], [55, 70], [75, 85]]
+  ring_azimuth_sectors: [16, 16, 16, 4]
+  max_sync_skew_ms: 20
+geometry:
+  mode: learned_sdf
+pose_refinement:
+  exclude_workspace: true
+  masknet_exclusion: false
+reconstruction:
+  allow_interior_depth: false
+  depth_weight: 0.0
+  optimise_estimated_poses: false
+  refine_calibrated_contours: false
+live_scan:
+  capture_profile: handheld # Continuous handheld motion; image/pose/sync QC still required
+  opencv_threads: 2
+  visualization_fps: 8
+  current_points: 6000
+  map_points: 30000
+  tracking:
+    enabled: true
+    max_size: 640
+    max_tracks: 400
+    orb_features: 1000
+    orb_interval: 8
+    recent_keyframes: 2
+    max_unverified_frames: 16
+    max_unverified_s: 1.0
+    metric_guard:
+      refine_on_reject: true

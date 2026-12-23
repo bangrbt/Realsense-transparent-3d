@@ -1,0 +1,15 @@
+# Generate and measure a board before selecting this profile.
+base_config: geotrans.yaml
+allow_estimated_poses: true
+capture_pose:
+  backend: aruco_board
+  layout: outputs/diagnostics/print_aruco/transparent3d_aruco_A3_layout.json
+  min_markers: 3
+  max_reprojection_px: 2.0
+  max_cross_marker_px: 3.0
+  min_image_hull_px2: 500
+reconstruction:
+  optimise_fiducial_poses: true
+  pose_translation_limit_m: 0.005
+  pose_rotation_limit_deg: 1.0
+  pose_prior_weight: 0.05
