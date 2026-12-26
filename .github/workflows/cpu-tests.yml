@@ -1,0 +1,28 @@
+name: CPU tests
+'on': [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONDONTWRITEBYTECODE: '1'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+      CUDA_VISIBLE_DEVICES: ''
+      MPLCONFIGDIR: /tmp/transparent3d-mpl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Runtime libraries for Qt and Open3D
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libopengl0 libgomp1
+      - name: CPU PyTorch (no weights)
+        run: python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Core dependencies (no data or weights)
+        run: python -m pip install -r requirements.txt
+      - name: Entire self-contained suite
+        run: python -m unittest discover -s tests -v
