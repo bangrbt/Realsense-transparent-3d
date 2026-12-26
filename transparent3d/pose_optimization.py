@@ -33,6 +33,16 @@ class PoseCorrections(nn.Module):
         upper = torch.cat((R, (-R@center)[:, None]), dim=1)
         return torch.cat((upper, old[3:4]), dim=0)
 
+    def poses(self):
+        """All corrected poses at once; the same algebra as ``pose``."""
+        rotation, shift = self.deltas()
+        x, y, z = rotation.unbind(-1); zero = x*0
+        skew = torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), -1).reshape(-1, 3, 3)
+        old = self.original
+        R = (old[:, :3, :3] @ torch.matrix_exp(skew) if self.lock_support_plane else torch.matrix_exp(skew) @ old[:, :3, :3])
+        center = -(old[:, :3, :3].transpose(1, 2) @ old[:, :3, 3:])[..., 0] + shift
+        return torch.cat((torch.cat((R, -(R @ center[..., None])), 2), old[:, 3:4]), 1)
+
     def regularizer(self):
         rotation, shift = self.deltas()
         normalised = torch.cat((rotation/math.radians(1.), shift/.01), dim=1)

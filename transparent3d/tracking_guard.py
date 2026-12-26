@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from transparent3d.calibration import unproject
 from transparent3d.geometry import validate_pose,workspace_roi
+from transparent3d.geotrans_geometry import camera_pixels
 
 
 class PoseVerificationError(ValueError):
@@ -16,10 +17,18 @@ class PoseVerificationError(ValueError):
 
 
 class BackgroundMetricGuard:
-    def __init__(self,K,distortion,depth_scale,radius,height,options=None):
+    def __init__(self,K,distortion,depth_scale,radius,height,options=None,
+                 distortion_model='brown_conrady'):
         self.K=np.asarray(K,float);self.distortion=np.asarray(distortion,float)
         self.depth_scale=float(depth_scale);self.radius=radius;self.height=height
         self.options=dict(options or {});self.support=None
+        self.distortion_model=distortion_model
+
+    def unproject(self,pixels,z):
+        return unproject(pixels,z,self.K,self.distortion,self.distortion_model)
+
+    def project(self,world,pose):
+        return camera_pixels(world@pose[:3,:3].T+pose[:3,3],self.K,self.distortion,self.distortion_model)
 
     def sample(self,depth,pixels):
         if depth is None or np.asarray(depth).ndim!=2:raise ValueError('Thiếu depth nền để kiểm chứng pose')
@@ -48,7 +57,7 @@ class BackgroundMetricGuard:
         z,valid=self.sample(depth,pixels)
         valid&=self.excluded(depth.shape,pose)[pixels[:,1],pixels[:,0]]==0
         if valid.sum()<16:raise ValueError('Thiếu depth mặt bàn ngoài ROI để khởi tạo kiểm chứng pose')
-        camera=unproject(pixels[valid],z[valid],self.K,self.distortion)
+        camera=self.unproject(pixels[valid],z[valid])
         world=(camera-pose[:3,3])@pose[:3,:3]
         radius=np.linalg.norm(world[:,:2],axis=1)
         keep=(abs(world[:,2])<.006)&(radius>self.radius*1.25)&(radius<max(.22,self.radius*3))
@@ -64,7 +73,7 @@ class BackgroundMetricGuard:
         z,valid=self.sample(depth,pixels)
         if valid.sum()<16 or valid.mean()<.4:
             raise ValueError('Thiếu depth nền ổn định tại các điểm bám; chưa xác nhận pose')
-        observed=unproject(pixels[valid],z[valid],self.K,self.distortion)
+        observed=self.unproject(pixels[valid],z[valid])
         predicted=world[valid]@pose[:3,:3].T+pose[:3,3]
         error=np.linalg.norm(observed-predicted,axis=1)
         # Conservative sensor allowance growing with range; not an accuracy claim.
@@ -87,7 +96,7 @@ class BackgroundMetricGuard:
         z,valid=self.sample(depth,pixels)
         if valid.sum()<24:raise ValueError('Too few stable background pairs for metric refinement')
         source=np.asarray(world,float)[valid]
-        target=unproject(pixels[valid],z[valid],self.K,self.distortion);weights=np.ones(len(source))
+        target=self.unproject(pixels[valid],z[valid]);weights=np.ones(len(source))
         for _ in range(5):
             weights/=weights.sum();a=weights@source;b=weights@target
             covariance=((source-a)*weights[:,None]).T@(target-b)
@@ -103,7 +112,7 @@ class BackgroundMetricGuard:
         distance=float(np.linalg.norm(center-previous_center))
         angle=float(np.degrees(np.linalg.norm(cv2.Rodrigues(rotation@pose[:3,:3].T)[0])))
         if distance>.03 or angle>3.:raise ValueError('Metric correction exceeds its safe bound')
-        uv=cv2.projectPoints(world,cv2.Rodrigues(rotation)[0],translation,self.K,self.distortion)[0].reshape(-1,2)
+        uv=self.project(world,refined)
         rms=float(np.sqrt(np.mean(np.sum((uv-pixels)**2,axis=1))))
         if rms>2.:raise ValueError('Metric correction fails native image reprojection')
         report=self.verify(refined,world,pixels,depth)
@@ -115,7 +124,7 @@ class BackgroundMetricGuard:
         """Also usable in a read-only audit of cached estimated poses."""
         pose=validate_pose(pose)
         if self.support is None:raise ValueError('Chưa có mặt đỡ tham chiếu để kiểm chứng pose')
-        uv=cv2.projectPoints(self.support,cv2.Rodrigues(pose[:3,:3])[0],pose[:3,3],self.K,self.distortion)[0].reshape(-1,2)
+        uv=self.project(self.support,pose)
         camera_support=self.support@pose[:3,:3].T+pose[:3,3]
         zsupport,visible=self.sample(depth,uv);visible&=camera_support[:,2]>.15
         ids=np.flatnonzero(visible)
@@ -123,7 +132,7 @@ class BackgroundMetricGuard:
             xy=np.rint(uv[ids]).astype(int);mask=self.excluded(depth.shape,pose)
             visible[ids[mask[xy[:,1],xy[:,0]]>0]]=False
         if visible.sum()<12:raise ValueError('Không thấy đủ mặt đỡ ngoài ROI; chưa xác nhận pose')
-        measured=unproject(uv[visible],zsupport[visible],self.K,self.distortion)
+        measured=self.unproject(uv[visible],zsupport[visible])
         measured_world=(measured-pose[:3,3])@pose[:3,:3]
         plane_error=abs(measured_world[:,2])
         plane_tolerance=self.options.get('plane_base_tolerance_m',.008)+.005*zsupport[visible]**2

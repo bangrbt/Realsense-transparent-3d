@@ -1,5 +1,7 @@
 # GeoTrans-SAM2: conservative executable baseline, not trained full paper model.
 base_config: foundation.yaml
+pose_refinement:
+  support_plane_region: local_origin
 segmentation:
   backend: geotrans_sam2
   use_scene_model: false
@@ -32,8 +34,12 @@ reconstruction:
   depth_weight: 0.0
   soft_hull_initialization: true
   predicted_normal_weight: 0.0
-  rgb_rim_constraints: false
+  rgb_rim_constraints: true # Vành miệng tròn thấy trong RGB; bị bác nếu silhouette đòi vật cao hơn vành này
+  silhouette_top_constraint: true # Cắt chóp giả trên miệng phẳng; vật đỉnh cong chỉ báo khoảng chiều cao
   refine_calibrated_contours: false
   optimise_estimated_poses: true
+  # Tối ưu Transparent3DSDF bằng tia của mọi góc train, xuất trên lưới đều: docs/RAY_FIT.md
+  ray_fit: true
+  iterations: 600
 auto_qc:
   enabled: false

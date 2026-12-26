@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from transparent3d.scene import read_json, write_json, write_image
+from transparent3d.mesh_check import is_watertight
 
 
 def digest(path):
@@ -74,7 +75,7 @@ def build(root, destination):
     if not np.isfinite(field).all() or any(np.take(field,[0,-1],axis=k).min()<=0 for k in range(3)):
         raise ValueError('Vùng quan sát không đủ tạo đường bao hỗ trợ.')
     hull,_=extract_surface(field,axes)
-    if not hull.is_watertight():
+    if not is_watertight(hull):
         raise ValueError('Thể tích đồng thuận chưa kín.')
     output=Path(destination)/'contour_support'
     output.mkdir(exist_ok=False)

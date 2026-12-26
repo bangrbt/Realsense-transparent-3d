@@ -18,7 +18,7 @@ from transparent3d.geotrans_calibration import probability, load_temperature
 from transparent3d.geotrans_geometry import validated_observation, lovo_feedback
 from transparent3d.scene import read_json, write_json
 
-VERSION = 'geotrans-sam2-lovo-v3'
+VERSION = 'geotrans-sam2-lovo-v4-sdk'
 
 
 @dataclass

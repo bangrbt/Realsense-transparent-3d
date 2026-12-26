@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import numpy as np
+from transparent3d.mesh_check import topology
 import torch
 
 from transparent3d.scene import View, write_json, write_image
@@ -128,7 +129,7 @@ class ContourTests(unittest.TestCase):
         # historical geometry/accuracy contract separate from clean contour_off.
         result,info=refine(prior,scene,range(len(poses)),center,.03,False,None,stabilize=True)
         self.assertTrue(info['accepted'],info)
-        self.assertTrue(result.is_watertight())
+        self.assertEqual(topology(result),(True,False))   # Open3D reports pairs here that do not touch
         self.assertGreater(info['refined_train_iou_stride2'],info['prior_train_iou_stride2'])
         error=abs(np.linalg.norm(np.asarray(result.vertices)-center,axis=1)-.012)
         self.assertLess(float(np.mean(error)),.001)

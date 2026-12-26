@@ -35,10 +35,14 @@ def camera_pixels(camera, K, distortion=None, distortion_model='brown_conrady'):
     if model == 'brown_conrady':
         return cv2.projectPoints(camera, np.zeros(3), np.zeros(3), K, distortion)[0].reshape(-1, 2)
     if model == 'inverse_brown_conrady':
-        pinhole = camera @ K.T
-        pinhole = pinhole[:, :2]/np.maximum(camera[:, 2:], 1e-8)
-        return cv2.undistortPointsIter(pinhole.reshape(-1, 1, 2), K, distortion, None, K,
-            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-10)).reshape(-1, 2)
+        # Match librealsense rs2_project_point_to_pixel, including the radial
+        # coordinates used by its inverse-Brown tangential terms. Inverting
+        # OpenCV's forward-Brown polynomial is not the SDK mapping.
+        xy=camera[:,:2]/np.maximum(camera[:,2:],1e-8)
+        radius2=np.sum(xy*xy,axis=1);k1,k2,p1,p2,k3=np.asarray(distortion).ravel()
+        radial=1+radius2*(k1+radius2*(k2+radius2*k3));x,y=(xy*radial[:,None]).T
+        native=np.c_[x+2*p1*x*y+p2*(radius2+2*x*x),y+2*p2*x*y+p1*(radius2+2*y*y)]
+        return native*np.array([K[0,0],K[1,1]])+np.array([K[0,2],K[1,2]])
     raise ValueError(f'GeoTrans chưa hỗ trợ distortion_model={distortion_model}.')
 
 
@@ -47,11 +51,16 @@ def camera_rays(pixels, K, distortion=None, distortion_model='brown_conrady'):
     if distortion is None or not np.any(distortion) or model == 'brown_conrady':
         return cv2.undistortPoints(pixels, K, distortion).reshape(-1, 2)
     if model == 'inverse_brown_conrady':
-        normalized = cv2.undistortPoints(pixels, K, None).reshape(-1, 2)
-        xyz = np.column_stack((normalized, np.ones(len(normalized))))
-        # Inverse Brown coefficients map distorted normalized coordinates to
-        # undistorted ones; OpenCV's forward polynomial evaluates that mapping.
-        return cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), np.eye(3), distortion)[0].reshape(-1, 2)
+        native=cv2.undistortPoints(pixels,K,None).reshape(-1,2)
+        xy=native.copy();k1,k2,p1,p2,k3=np.asarray(distortion).ravel()
+        # SDK uses ten fixed-point iterations; validated against its installed
+        # deprojection primitive, not only against our own round trip.
+        for _ in range(10):
+            radius2=np.sum(xy*xy,axis=1)
+            radial=1+radius2*(k1+radius2*(k2+radius2*k3));x,y=(xy*radial[:,None]).T
+            tangent=np.c_[2*p1*x*y+p2*(radius2+2*x*x),2*p2*x*y+p1*(radius2+2*y*y)]
+            xy=(native-tangent)/radial[:,None]
+        return xy
     raise ValueError(f'GeoTrans chưa hỗ trợ distortion_model={distortion_model}.')
 
 

@@ -13,6 +13,7 @@ from transparent3d.geotrans_training import binary_metrics
 from transparent3d.evaluation import raycast_silhouettes
 from transparent3d.mesh_preview import OrthographicPreview
 from transparent3d.quality import geometry_view_split
+from transparent3d.mesh_check import topology as topology_of
 
 FONT='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
 
@@ -67,7 +68,7 @@ def _gallery(out,scene):
 def _topology(mesh):
     _,counts,_=mesh.cluster_connected_triangles()
     return dict(vertices=len(mesh.vertices),triangles=len(mesh.triangles),components=len(counts),
-        watertight=bool(mesh.is_watertight()),self_intersecting=bool(mesh.is_self_intersecting()),
+        **dict(zip(('watertight','self_intersecting'),topology_of(mesh))),
         self_intersection_pairs=len(mesh.get_self_intersecting_triangles()),
         nonmanifold_edges=len(mesh.get_non_manifold_edges(allow_boundary_edges=False)),
         boundary_or_nonmanifold_vertices=len(mesh.get_non_manifold_vertices()),
@@ -104,7 +105,7 @@ def _geometry(out,scene_name):
         jpath,jinfo=selected_surface(joint_folder);joint=o3d.io.read_triangle_mesh(str(jpath))
         donors=[improved_scene.views[i] for i in train]
         fixed_score=score(meshes['improved'],donors,scene.K,None);joint_score=score(joint,donors,scene.K,None)
-        topology=bool(joint.is_watertight() and not joint.is_self_intersecting())
+        topology=topology_of(joint)==(True,False)
         promote=bool(topology and joint_score>=fixed_score+.002)
         selection.update(additional_joint_ablation_available=True,joint_selected=promote,
             fixed_model_common_camera_training_iou=fixed_score,joint_model_common_camera_training_iou=joint_score,

@@ -231,6 +231,12 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
     records=read_json(directory/'frames.json');intr=read_json(directory/'intrinsics.json')
     init=read_json(directory/'initialization/frame.json');anchor=validate_pose(init['T_cam_from_world'])
     K=np.array([[intr['fx'],0,intr['cx']],[0,intr['fy'],intr['cy']],[0,0,1.]],float);D=np.array(intr.get('coeffs',[0.]*5))
+    region=config.get('pose_refinement',{}).get('support_plane_region','global')
+    if region not in ('global','local_origin'):raise ValueError('Unknown support_plane_region')
+    support_radius=None
+    if region=='local_origin':
+        volume=read_json(directory/'workspace.json') if (directory/'workspace.json').is_file() else config['workspace']
+        support_radius=float(volume['radius_m'])
     exclude_workspace=config.get('pose_refinement',{}).get('exclude_workspace',False)
     session=None if exclude_workspace else AnnotationSession(directory,config,checkpoint)
     predicted_session=None
@@ -257,7 +263,8 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
                 mask=cv2.bitwise_or(mask,cv2.dilate(np.uint8(prediction>0)*255,np.ones((25,25),np.uint8)))
             original.append(validate_pose(record['T_cam_from_world']))
         if image is None or depth is None or mask is None: raise ValueError(f'Thiếu ảnh/depth/mask {name}')
-        try:planes.append(depth_support_plane(depth,mask,K,D,intr['depth_scale'],original[-1]))
+        try:planes.append(depth_support_plane(depth,mask,K,D,intr['depth_scale'],original[-1],
+            support_radius_m=support_radius,distortion_model=intr.get('distortion_model','brown_conrady')))
         except ValueError as exc:planes.append(None)
         digest=hashlib.sha256(image.tobytes()+depth.tobytes()+mask.tobytes()+json.dumps(intr,sort_keys=True).encode()+str(feature_count).encode()+b'RGB_SIFT_depth_optional_v2').hexdigest()
         path=cache/f'{name}.npz'
@@ -377,6 +384,7 @@ def refine_scene_poses(directory,output,progress=None,cancelled=None,feature_cou
             'heldout_pair_p90_px_before':float(np.percentile(before,90)),'heldout_pair_p90_px_after':float(np.percentile(after,90)),
             'solver':solver,'bundle_adjustment':bundle_report,'excluded_frames':[names[i] for i in excluded],'rejected_pairs':rejected,'metric_accuracy_independently_verified':False,
             'support_plane_constraints':plane_supported,'support_plane_views':plane_count,
+            'support_plane_region':region,
             'support_height_and_tilt_fixed':hard_support,
             'note':'Reserved background matches validate/select pair transforms and graph acceptance; they are not independent test data or metric ground truth. No object depth surface is fitted.'}
     write_json(output/'report.json',report)

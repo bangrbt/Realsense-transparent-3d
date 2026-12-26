@@ -12,6 +12,7 @@ from transparent3d.scene import View,Scene,read_json,write_json,intrinsics_matri
 from transparent3d.quality import geometry_view_split
 from transparent3d.contour_field import consensus,stabilize_round_sections,extract_surface
 from transparent3d.isolation_3d import distances,render
+from transparent3d.mesh_check import is_watertight
 
 SOURCE=Path('outputs/experiments/residual_isolation_20261221')
 CHECKPOINTS=dict(original_hflip=ORIGINAL,run_B=Path('outputs/experiments/real_edges/B/transparent3d_real.pt'),
@@ -98,7 +99,7 @@ def run(root):
                 info[mode]=value;continue
             mesh,cleanup=value
             o3d.io.write_triangle_mesh(str(out/('contour_'+mode+'.ply')),mesh)
-            info[mode]=dict(cleanup=cleanup,watertight=mesh.is_watertight(),
+            info[mode]=dict(cleanup=cleanup,watertight=is_watertight(mesh),
                            self_intersection_pairs=len(mesh.get_self_intersecting_triangles()))
         write_json(out/'field.json',info)
         print(branch,info['nodes'],info['eligible_slices'],flush=True)

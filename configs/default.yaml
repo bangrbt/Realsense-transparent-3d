@@ -40,6 +40,19 @@ pose_refinement:
   exclude_workspace: true # Pose nền không phụ thuộc mask vật hoặc nhãn tay; loại toàn thể tích ROI
   feature_count: 2500
   require_support_plane: true # Pose cầm tay cần nền bàn đục nhìn thấy được
+pose_consistency: # Mask và pose các góc phải cùng tạo một khối; không chứng minh đúng tỉ lệ mm
+  enabled: true
+  action: report # report: cảnh báo; block: dừng trước tối ưu khi đa số góc không khớp
+  max_median_offset_mm: 3.0 # Ngưỡng heuristic, xem docs/POSE_CONSISTENCY.md
+  max_p90_offset_mm: 10.0
+  min_median_iou: 0.80
+mask_reliability: # Tự nhận/sửa/bỏ mask theo độ khớp nhiều góc; không cần sửa tay, xem docs/MASK_RELIABILITY.md
+  enabled: true
+  repair: true # Hỏi lại SAM2 bằng hộp và điểm chiếu từ khối chung; false: chỉ nhận hoặc bỏ
+  accept_iou: 0.85
+  max_offset_mm: 10.0
+  align: true # Chỉ pose ước lượng: bù trượt ngang trên mặt bàn; không đổi chiều cao/độ nghiêng
+  align_limit_mm: 30.0
 segmentation:
   tta_mode: hflip # legacy_multiscale restores historical flip + scale inference
   rgb_refinement: geometric # GrabCut chỉ bật tường minh khi debug/đối chiếu
@@ -101,6 +114,7 @@ reconstruction:
   hull_initialization_steps: 300 # Khởi tạo SDF theo visual hull của cảnh, không dùng CAD
   depth_weight: 0.05 # Chỉ depth qua kiểm tra đa góc; bỏ qua nếu không đủ bằng chứng
   rgb_rim_constraints: true # Chỉ dùng vành tròn trên cùng khi nhiều góc RGB xác nhận; không ép mọi vật thành trụ
+  silhouette_top_constraint: true # Cắt chóp giả của visual hull trên miệng phẳng; vật đỉnh cong chỉ báo khoảng chiều cao
 auto_qc:
   enabled: true
   accept_iou: 0.90
@@ -113,3 +127,14 @@ training:
   learning_rate: 0.001
   epochs: 30
   seed: 17
+live_scan:
+  tracking:
+    enabled: true
+    metric_guard: true
+    max_reference_keyframes: 96
+    nearby_references: 3
+    appearance_references: 3
+    object_reference_keyframes: 8
+    # Native 1280-wide raster; scaled to the actual resolution, minimum 3 px.
+    # Disagreement between poses of the SAME frame, not inter-frame motion.
+    max_reference_roi_disagreement_px: 6.0

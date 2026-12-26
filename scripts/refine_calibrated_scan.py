@@ -17,6 +17,7 @@ from transparent3d.evidence import surface_evidence
 from transparent3d.quality import geometry_view_split, reconstruction_quality
 from transparent3d.scene import load_scene, read_json, write_json
 from transparent3d.reconstruction import mesh_from_checkpoint
+from transparent3d.mesh_check import topology
 
 
 def reexport(source, destination):
@@ -100,7 +101,7 @@ def reexport(source, destination):
     report.update(contour_refinement=detail,mesh_cleanup=detail['cleanup'],surface_evidence=stats,
                   extent_mm=(np.ptp(vertices,axis=0)*1000).tolist(),surface_z_bounds_mm=bounds,
                   workspace_edge_touched=edges,components=component_diagnostics(objects),object_count=len(objects),
-                  watertight=mesh.is_watertight(),self_intersecting=mesh.is_self_intersecting(),
+                  **dict(zip(('watertight','self_intersecting'),topology(mesh))),
                   median_iou=float(np.median(train)),mean_iou=float(np.mean(train)),
                   heldout_mean_iou=float(np.mean(test)),heldout_median_iou=float(np.median(test)),
                   parent_run=str(source),parent_checkpoint_sha256=digest(checkpoint),

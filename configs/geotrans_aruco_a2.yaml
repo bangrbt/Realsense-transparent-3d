@@ -1,0 +1,5 @@
+# Same as geotrans_aruco.yaml, for the A2 print (90 mm markers). A wrong paper size
+# is a pure scale error: reprojection stays good and the mesh is 1.5x off.
+base_config: geotrans_aruco.yaml
+capture_pose:
+  layout: outputs/diagnostics/print_aruco/transparent3d_aruco_A2_layout.json

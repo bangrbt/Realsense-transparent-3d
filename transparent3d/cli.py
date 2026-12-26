@@ -85,6 +85,9 @@ def parser():
     evaluate.add_argument('--thresholds-mm',type=float,nargs='+',default=[1,2,5])
     evaluate.add_argument('--regions',type=Path);evaluate.add_argument('--table-planes',type=Path)
     evaluate.add_argument('--session-report',type=Path,help='Bổ sung đánh giá vào report JSON đã chỉ định')
+    pose_check=sub.add_parser('pose-check',help='Đo độ khớp mask–pose giữa các góc trước khi tái tạo; chỉ đọc phiên')
+    pose_check.add_argument('scene',type=Path);pose_check.add_argument('--out',type=Path,required=True)
+    pose_check.add_argument('--masks-dir',type=Path);pose_check.add_argument('--pose-file',type=Path)
     for command in (doctor, studio, train, adapt, reconstruct, demo, export,benchmark,mask_eval,automatic):
         command.add_argument('--device', choices=['cpu', 'cuda'])
     for command in (reconstruct, demo):
@@ -93,7 +96,7 @@ def parser():
         command.add_argument('--allow-incomplete-coverage',action='store_true',help='Chỉ chạy chẩn đoán thiếu góc; không coi mesh là bề mặt đã được xác nhận.')
         command.add_argument('--full-frame', action='store_true', help='Đối chiếu với loss trên toàn ảnh thu nhỏ')
         command.add_argument('--no-envelope', action='store_true'); command.add_argument('--no-eikonal', action='store_true')
-    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic,capture_report):
+    for command in (doctor, hand_eye, studio, segment, train, adapt, dataset, reconstruct, demo, export, evaluate,benchmark,sources,fetch,importer,mask_eval,automatic,capture_report,pose_check):
         command.add_argument('--config', type=Path, default=ROOT/'configs/default.yaml')
     from transparent3d.zero_label_cli import register_commands
     register_commands(sub,ROOT)
@@ -128,6 +131,13 @@ def main(argv=None):
             from transparent3d.capture_report import audit_capture
             result=audit_capture(args.scene,args.out,config,args.pose_file)
             print(json.dumps({'capture_plan':result['capture_quality']['capture_plan'],'issues':result['issues']},indent=2,ensure_ascii=False));return 0
+        if args.command=='pose-check':
+            from transparent3d.pose_consistency import check_session,message
+            root=args.scene.resolve();target=args.out.resolve()
+            if target==root or root in target.parents:raise ValueError('Lưu báo cáo ở outputs/, tách khỏi dữ liệu quét gốc.')
+            if target.exists():raise ValueError('Chọn file báo cáo mới; báo cáo trước được giữ nguyên.')
+            result=check_session(args.scene,config,args.pose_file,args.masks_dir);write_json(args.out,result)
+            print(json.dumps({**{k:result.get(k) for k in ('status','views','offset_mm','median_iou','reasons','suspect_views','pose_sources')},'message':message(result)},indent=2,ensure_ascii=False));return 0
         if args.command=='auto-segment':
             from transparent3d.automatic_rgbd import build_selector,export_selection
             from transparent3d.scene import read_json,intrinsics_matrix

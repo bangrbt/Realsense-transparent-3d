@@ -70,7 +70,7 @@ def write_image(path, image):
     if not cv2.imwrite(str(path),image): raise OSError(f"Không lưu được ảnh: {path}")
 
 
-def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None, pose_file=None,qc_report_only=False,mask_metadata=None):
+def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu', artifacts=None, pose_file=None,qc_report_only=False,mask_metadata=None,excluded=None):
     from transparent3d.annotations import cached_prediction, mask_context
     directory = Path(directory)
     if mask_metadata is not None and masks_dir is None:raise ValueError('Metadata mask cần thư mục mask cung cấp tường minh.')
@@ -129,6 +129,7 @@ def load_scene(directory, config, masks_dir=None, checkpoint=None, device='cpu',
             rejected[name] = 'Pose chỉ là ước lượng/chưa rõ nguồn; cần hiệu chuẩn hoặc chọn allow-estimated-poses tường minh'; continue
         if record.get('pose_quality',{}).get('loop_consistency_ok') is False:
             rejected[name] = 'Tracking nền không nhất quán khi khép vòng; cần quét lại hoặc hiệu chuẩn robot'; continue
+        if excluded and name in excluded: rejected[name] = excluded[name]; continue
         pose = validate_pose(record['T_cam_from_world'])
         image = cv2.imread(str(directory/'color'/f'{name}.png'))
         if image is None:

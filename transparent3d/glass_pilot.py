@@ -8,6 +8,7 @@ import numpy as np
 from transparent3d.config import ROOT,load_config,FitConfig
 from transparent3d.scene import read_json,write_json
 from transparent3d.reconstruction_service import input_digest,run_reconstruction
+from transparent3d.mesh_check import is_watertight
 
 ORIGINAL_SHA256='697316946b45f40a41f32b2eecd800b8621189e2c29acde488c6c6dd7e92a19c'
 RUNS=('R0','R1','R2','R3')
@@ -110,7 +111,7 @@ def score(mesh_path,reference=None,measurements=None,regions=None):
     mesh=o3d.io.read_triangle_mesh(str(mesh_path))
     if not mesh.has_triangles():raise ValueError('Missing/empty predicted mesh')
     verts=np.asarray(mesh.vertices);result=dict(scale_alignment=False,registration='none',
-        components=len(mesh.cluster_connected_triangles()[1]),watertight=mesh.is_watertight(),
+        components=len(mesh.cluster_connected_triangles()[1]),watertight=is_watertight(mesh),
         self_intersections=len(mesh.get_self_intersecting_triangles()),
         surface=None,dimensions=None,regions=None)
     if reference:

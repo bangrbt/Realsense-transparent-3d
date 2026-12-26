@@ -11,6 +11,7 @@ from scipy.ndimage import gaussian_filter, gaussian_filter1d
 from transparent3d.evaluation import make_mesh, clean_surface, raycast_silhouettes
 from transparent3d.quality import reconstruction_preflight
 from transparent3d.tetrahedra import Tetrahedra
+from transparent3d.mesh_check import is_self_intersecting, topology
 
 
 def distance_map(view):
@@ -84,9 +85,12 @@ def consensus(axes, views, K, cancelled=None, weights=None, mode='rank_trim'):
             uvw = xyz.reshape(-1, 3) @ matrix[:, :3].T + matrix[:, 3]
             depth = uvw[:, 2].reshape(len(xy), -1)
             uv = uvw[:, :2] / np.maximum(uvw[:, 2:], .01)
-            # Limit both remap dimensions to the OpenCV signed-short range.
-            sampled = cv2.remap(image, uv.reshape(-1, len(z), 2), None, cv2.INTER_LINEAR,
-                                borderMode=cv2.BORDER_CONSTANT, borderValue=float('nan'))
+            # OpenCV limits each remap dimension to signed short; wide objects need several blocks.
+            uv = uv.reshape(-1, len(z), 2)
+            sampled = np.concatenate([cv2.remap(image, uv[k:k+30000], None, cv2.INTER_LINEAR,
+                                                borderMode=cv2.BORDER_CONSTANT, borderValue=float('nan')
+                                                ).reshape(-1, len(z))
+                                      for k in range(0, len(uv), 30000)])
             votes[..., i] = np.where(depth > .05, sampled*(depth/focal), np.nan)
         valid = np.isfinite(votes).sum(-1)
         # Average a short band around the 96th percentile of signed distances.
@@ -145,7 +149,7 @@ def stabilize_round_sections(field, axes):
     return result, int(eligible.sum())
 
 
-def extract_surface(field, axes):
+def extract_surface(field, axes, triangle_limit=40000):
     """March only sign-changing cubes with shared global edge indices."""
     grid = Tetrahedra(6)
     negative = field < 0
@@ -174,8 +178,8 @@ def extract_surface(field, axes):
     surface = make_mesh(vertices.numpy(), faces.numpy())
     original = len(surface.triangles)
     # Bound the cost of exact self-intersection tests on coplanar tetrahedra.
-    if original > 40000:
-        surface = surface.simplify_quadric_decimation(40000)
+    if triangle_limit and original > triangle_limit:
+        surface = surface.simplify_quadric_decimation(triangle_limit)
         surface.compute_vertex_normals()
     surface, info = clean_surface(surface)
     info['triangles_before_quadric_decimation'] = original
@@ -212,7 +216,7 @@ def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None,
         return keep('insufficient_training_coverage')
     if not mesh.is_edge_manifold(False) or not mesh.is_vertex_manifold():
         return keep('non_manifold_prior')
-    report['prior_signed_distance_used'] = not mesh.is_self_intersecting()
+    report['prior_signed_distance_used'] = not is_self_intersecting(mesh)
     vertices = np.asarray(mesh.vertices)
     pad = .12*np.ptp(vertices, axis=0).max()
     lo = np.maximum(center-scale, vertices.min(0)-pad)
@@ -250,7 +254,7 @@ def refine(mesh, scene, training, center, scale, floor, ceiling, cancelled=None,
         return keep('empty_or_truncated_field')
     candidate, cleanup = extract_surface(field, axes)
     report.update(cleanup=cleanup)
-    if not candidate.is_watertight() or candidate.is_self_intersecting():
+    if topology(candidate) != (True, False):
         return keep('invalid_topology')
     if len(candidate.cluster_connected_triangles()[1]) != len(mesh.cluster_connected_triangles()[1]):
         return keep('changed_component_count')

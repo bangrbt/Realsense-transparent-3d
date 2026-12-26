@@ -34,6 +34,7 @@ Studio giữ nguyên ba tab: **thu ảnh đa góc → phân đoạn và gán nh�
 | Nội dung | Hướng dẫn |
 |---|---|
 | Chuyển sang GeoTrans-SAM2, đánh giá bản thảo, thuật toán, ablation và phần chưa hoàn tất | [GeoTrans-SAM2](docs/GEOTRANS_SAM2.md) |
+| Cách khớp Transparent3DSDF với mask, kiểm tra lưới và số đo trước/sau | [Khớp bằng tia](docs/RAY_FIT.md) |
 | Cấu trúc thư mục, vị trí kết quả và bảo trì | [WORKSPACE](docs/WORKSPACE.md) |
 | Tái tạo auto, pilot D455 và handoff dữ liệu đa vật | [Runbook hiện hành](docs/engineering_runbook.md) |
 | Pipeline xử lý ảnh và hình học camera | [RGB-D và hình học](docs/GUIDE.md#rgb-rgb-d-và-độ-chính-xác-hình-học) |

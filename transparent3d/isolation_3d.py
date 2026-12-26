@@ -16,6 +16,7 @@ from transparent3d.config import FitConfig
 from transparent3d.reconstruction import reconstruct
 from transparent3d.contour_field import consensus,stabilize_round_sections,extract_surface
 from transparent3d.quality import geometry_view_split
+from transparent3d.mesh_check import is_watertight
 
 CONFIG=dict(grid_resolution=32,fine_grid_resolution=48,image_size=96,fine_image_size=128,
  iterations=600,hull_initialization_steps=200,batch_views=2,workspace_bounds=True,auto_bounds=False,
@@ -133,7 +134,7 @@ def distances(mesh,ref,samples=60000):
     for mm in [1,2,5]:
         precision=float((a<=mm).mean());recall=float((b<=mm).mean())
         f[str(mm)]=dict(precision=precision,recall=recall,fscore=2*precision*recall/max(1e-12,precision+recall))
-    return dict(regions=regions,fscore_mm=f,watertight=bool(mesh.is_watertight()),
+    return dict(regions=regions,fscore_mm=f,watertight=is_watertight(mesh),
         self_intersection_pairs=int(len(mesh.get_self_intersecting_triangles())),
         nonmanifold_edges=int(len(mesh.get_non_manifold_edges(allow_boundary_edges=False))),
         connected_components=len(mesh.cluster_connected_triangles()[1]),

@@ -296,8 +296,9 @@ class ScanEngine(threading.Thread):
                         tracker.radius=self.radius;tracker.height=self.height
                         pose,report=tracker.initialize(frame['color'],cmd['pixel'])
                     elif pose_options.get('backend','background')=='background':
-                        pose,report=table_frame(frame['depth'],intrinsics_matrix(self.intr),self.intr['depth_scale'],cmd['pixel'],self.intr.get('coeffs'))
-                        tracker=BackgroundTracker(intrinsics_matrix(self.intr),self.intr.get('coeffs',[0.]*5),self.intr['depth_scale'],self.radius,self.height,online_options=self.preview_options.get('tracking',{}))
+                        model=self.intr.get('distortion_model','brown_conrady')
+                        pose,report=table_frame(frame['depth'],intrinsics_matrix(self.intr),self.intr['depth_scale'],cmd['pixel'],self.intr.get('coeffs'),distortion_model=model)
+                        tracker=BackgroundTracker(intrinsics_matrix(self.intr),self.intr.get('coeffs',[0.]*5),self.intr['depth_scale'],self.radius,self.height,online_options=self.preview_options.get('tracking',{}),distortion_model=model)
                         tracker.initialise(frame['color'],frame['depth'],pose)
                     else:raise ValueError('capture_pose.backend phải là background hoặc aruco_board.')
                     self.tracker=tracker
@@ -316,10 +317,17 @@ class ScanEngine(threading.Thread):
                     if self.writer is None:
                         cfg=copy.deepcopy(self.config);cfg['capture']=self.options
                         self.writer=DurableWriter(SessionRecorder(self.path,self.intr,cfg,self.world_id,self.origin,self.radius,self.height),self.acks);self.writer.start()
+                    if hasattr(self.tracker,'set_phase'):self.tracker.set_phase(phase)
                     self.phase=phase;self.paused=False;self.saved_poses=[];self.coverage=Coverage(self.height,self.options);self.policy.reset()
                     self.event(type='phase',phase=phase)
-                elif action=='pause':self.paused=True;self.playing=False;self.event(type='paused')
-                elif action=='resume':self.paused=False;self.playing=bool(self.replay);self.event(type='resumed')
+                elif action=='pause':
+                    self.paused=True;self.playing=False
+                    if hasattr(self.tracker,'set_learning_enabled'):self.tracker.set_learning_enabled(False)
+                    self.event(type='paused')
+                elif action=='resume':
+                    self.paused=False;self.playing=bool(self.replay)
+                    if hasattr(self.tracker,'set_learning_enabled'):self.tracker.set_learning_enabled(True)
+                    self.event(type='resumed')
                 elif action in ('manual','additional'):self.manual=action
                 elif action=='reset_preview':self.model.clear_visualization();self.cached_revision=-1;self.event(type='preview_reset')
                 elif action=='finish':

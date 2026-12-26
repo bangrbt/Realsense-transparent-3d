@@ -182,6 +182,18 @@ class SegmentationThread(QThread):
                 report['auto_qc']=inspected.auto_qc
                 if not inspected.auto_qc.get('safe_to_optimize',True):
                     report['warnings']=['Mask đã lưu; mesh lần trước chưa qua kiểm tra với mask hiện tại.']+inspected.auto_qc.get('warnings',[])
+            if self.selected_name is None and not report['cancelled'] and self.config.get('pose_consistency',{}).get('enabled',True):
+                from transparent3d.pose_consistency import check_session,message
+                self.status.emit(99,'Đã lưu mask · đang kiểm tra độ khớp mask–pose giữa các góc...')
+                try:
+                    consistency=check_session(self.directory,self.config,pose_file,cancelled=self.isInterruptionRequested)
+                    write_json(self.directory/'processing/pose_consistency.json',consistency)
+                    warning=message(consistency)
+                    if warning and pose_file is None:warning+=' Đo trên pose lúc quét, chưa qua hiệu chỉnh.'
+                    if warning:report['warnings']=[warning]+report.get('warnings',[])
+                except InterruptedError:report['cancelled']=True
+                except (OSError,ValueError,KeyError,cv2.error) as exc:  # Saved masks stay usable when this diagnostic cannot run.
+                    report['warnings']=[f'Chưa kiểm tra được độ khớp mask–pose: {exc}']+report.get('warnings',[])
             self.completed.emit(report)
         except torch.cuda.OutOfMemoryError:
             self.failed.emit('Không đủ VRAM CUDA. Lưu và đóng tác vụ GPU khác rồi chạy lại; ảnh/depth gốc vẫn được giữ.')
@@ -446,8 +458,9 @@ class Studio(ScanStudioMixin,QMainWindow):
                 tracker.radius=self.radius.value()/100;tracker.height=self.height.value()/100
                 pose,report=tracker.initialize(self.frame['color'],pixel)
             elif pose_options.get('backend','background')=='background':
-                pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion)
-                tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100)
+                model=self.intrinsics.get('distortion_model','brown_conrady')
+                pose, report = table_frame(tracking_depth,K,self.intrinsics['depth_scale'],pixel,distortion,distortion_model=model)
+                tracker = BackgroundTracker(K,distortion,self.intrinsics['depth_scale'],self.radius.value()/100,self.height.value()/100,distortion_model=model)
                 tracker.initialise(self.frame['color'],tracking_depth,pose)
             else:raise ValueError('capture_pose.backend phải là background hoặc aruco_board.')
             normal=pose[:3,2]
@@ -892,7 +905,7 @@ class Studio(ScanStudioMixin,QMainWindow):
         self.message(f"{'Đã dừng' if report['cancelled'] else 'Hoàn tất phân đoạn'}: {report['predicted']} mask tự động, "
                      f"giữ {report['reviewed_preserved']} nhãn đã kiểm tra, {report['needs_review']} mask có cảnh báo, {len(report['failed'])} ảnh lỗi. "
                      +(' '.join(report['warnings']) if report.get('warnings') else
-                       '100% là tiến trình, chưa xác nhận chất lượng. Có thể bấm Tái tạo sau khi kiểm tra mask; nhãn dự đoán không được tính là nhãn đã kiểm tra.')+mesh_note)
+                       '100% là tiến trình, chưa xác nhận chất lượng. Không cần sửa tay: bấm Tái tạo, hệ thống tự nhận, sửa hoặc bỏ từng mask theo độ khớp giữa các góc. Mask tự động không được tính là nhãn đã kiểm tra.')+mesh_note)
 
     def train_from_labels(self):
         if self.scan_engine is not None:

@@ -1,5 +1,8 @@
 # Tab 1: quét RGB-D, camera pose và coverage trực tiếp
 
+Bản sửa giữ mốc nền và chống tích lũy trôi ROI ngày 24/12/2026:
+[cách chạy, thuật toán và giới hạn kiểm chứng](ROI_STABILITY.md).
+
 Tab 1 được nâng cấp bên trong Studio; Tab 2 phân đoạn và Tab 3 tái tạo vẫn giữ
 chức năng/thứ tự. Không có ứng dụng hoặc cửa sổ Open3D riêng. Không chạy MaskNet
 hay tối ưu SDF hàng nghìn bước trong vòng lặp streaming.
@@ -345,7 +348,8 @@ Live tracker hiện kiểm cả lỗi chiếu 2D và bằng chứng RGB-D:
 Các phép kiểm trên phát hiện nhiều dạng trôi nhưng không chứng nhận pose ground
 truth hoặc loại hết trôi song song mặt bàn/yaw trên nền lặp. Mặt đỡ/nền phải đứng
 yên; lớp phủ rung, thay đổi vật đục xung quanh hoặc phản xạ có thể làm mất bám.
-Chế độ tracker legacy ngoài live giữ API/mặc định cũ. Đối chiếu debug live có thể
+Chế độ tracker legacy ngoài live giữ API; bản sửa reference bank ngày 24/12/2026
+cũng áp dụng cho nhánh này. Đối chiếu debug live có thể
 tắt `metric_guard: false`; không diễn giải chế độ đó là kiểm chứng pose đầy đủ.
 Không thêm model/trọng số, marker hoặc sửa UR3/tay–mắt.
 

@@ -1,0 +1,5 @@
+# A3 board whose 100 mm check bar measures 97.5 mm (printer shrank the page).
+# The layout comes from scripts/measure_aruco_board.py; rerun it after re-measuring.
+base_config: geotrans_aruco.yaml
+capture_pose:
+  layout: outputs/diagnostics/print_aruco_20261225/transparent3d_aruco_A3_measured_layout.json

@@ -17,6 +17,24 @@ from transparent3d.glass_pilot import validate_split,prepare,execute
 
 
 class PilotReadinessTests(unittest.TestCase):
+    def test_explicit_reviewed_geometry_keeps_accepted_background_plane_constraints(self):
+        from test_annotations import annotation_fixture
+        from transparent3d.geometry_router import load_sensor_scene
+        with TemporaryDirectory() as d:
+            root=Path(d);source=root/'scan';source.mkdir();records=annotation_fixture(source)
+            masks=root/'provided';masks.mkdir();out=root/'result'
+            for row in records:
+                raster=np.zeros((120,160),'uint8');raster[40:85,65:95]=255
+                cv2.imwrite(str(masks/(row['stem']+'.png')),raster)
+            pose_file=root/'poses/refined_frames.json'
+            write_json(pose_file,records)
+            support=dict(accepted=True,support_plane_constraints=True,support_plane_views=4)
+            write_json(pose_file.parent/'report.json',support)
+            cfg=load_config();cfg['reconstruction']['allow_interior_depth']=False
+            scene=load_sensor_scene(source,out,None,cfg,masks_dir=masks,pose_file=pose_file,reviewed=True)
+            self.assertEqual(scene.pose_refinement,support)
+            self.assertTrue(all(v.provenance['method']=='explicit_reviewed_mask' for v in scene.views))
+
     def test_disjoint_capture_plan_has_52_cells_and_legacy_stays_72(self):
         from transparent3d.quality import capture_plan
         cfg=load_config(ROOT/'configs/glass01_pilot.yaml')

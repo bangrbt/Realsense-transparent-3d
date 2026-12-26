@@ -17,6 +17,7 @@ from transparent3d.scene import read_json,write_json
 from transparent3d.quality import geometry_view_split,reconstruction_preflight
 from transparent3d.contour_field import distance_map,extract_surface,score,azimuth_sectors,sector_field
 from transparent3d.evaluation import raycast_silhouettes
+from transparent3d.mesh_check import topology as topology_of
 
 
 def native_field(axes,views,K,min_fraction=.45,cancelled=None,mode='rank_trim'):
@@ -115,7 +116,7 @@ def refined_surface(scene,prior_mesh,checkpoint,fit,out,device='cpu',allow_estim
     candidate,cleanup=extract_surface(field,axes)
     before=score(prior_mesh,donors,scene.K,cancelled);after=score(candidate,donors,scene.K,cancelled)
     components_before=len(prior_mesh.cluster_connected_triangles()[1]);components_after=len(candidate.cluster_connected_triangles()[1])
-    topology=bool(candidate.is_watertight() and not candidate.is_self_intersecting())
+    topology=topology_of(candidate)==(True,False)
     accepted=topology and after>=before-.01 and components_after==components_before
     info.update(accepted=accepted,step_m=step,lattice_shape=list(field.shape),unknown_fraction=float((~finite).mean()),
         topology_passed=topology,components_before=components_before,components_after=components_after,
@@ -137,7 +138,7 @@ def regularized_surface(scene,mesh,fit,out):
     for iterations in (1,3,5):
         candidate=mesh.filter_smooth_taubin(number_of_iterations=iterations)
         displacement=float(np.linalg.norm(np.asarray(candidate.vertices)-original,axis=1).max())
-        topology=bool(candidate.is_watertight() and not candidate.is_self_intersecting())
+        topology=topology_of(candidate)==(True,False)
         value=score(candidate,donors,scene.K,None)
         accepted=bool(topology and displacement<=.0005 and value>=before-.01 and len(candidate.cluster_connected_triangles()[1])==components)
         info=dict(method='bounded_local_Taubin_regularization',iterations=iterations,accepted=accepted,
@@ -199,7 +200,7 @@ def run_geometry_comparison(out,scene_name,device='cuda',variant='improved'):
         write_json(target/'contour_refinement.json',refinement)
         o3d.io.write_triangle_mesh(str(target/'mesh_final.ply'),selected)
         report['native_contour_refinement']=refinement
-        report['final_topology']={'watertight':selected.is_watertight(),'self_intersecting':selected.is_self_intersecting(),
+        report['final_topology']={**dict(zip(('watertight','self_intersecting'),topology_of(selected))),
             'components':len(selected.cluster_connected_triangles()[1])}
     report['camera_scope']='D455_background_estimated' if scene_name=='d455' else 'TORM_inferred_intrinsics_extrinsics_scale_unverified'
     report['segmentation_pretrained_weights_used']=True
@@ -258,7 +259,7 @@ def quadric_surface(scene,mesh,fit,out):
         candidate=mesh.simplify_quadric_decimation(int(len(mesh.triangles)*fraction))
         candidate.remove_degenerate_triangles();candidate.remove_unreferenced_vertices();candidate.compute_vertex_normals()
         delta=max(distance(mesh,candidate),distance(candidate,mesh));value=score(candidate,donors,scene.K,None)
-        topology=bool(candidate.is_watertight() and not candidate.is_self_intersecting())
+        topology=topology_of(candidate)==(True,False)
         accepted=bool(topology and delta<=.0005 and value>=before-.01 and len(candidate.cluster_connected_triangles()[1])==count)
         info=dict(method='guarded_quadric_retessellation',accepted=accepted,target_triangle_fraction=fraction,
             topology_passed=topology,training_iou_before=before,training_iou_after=value,

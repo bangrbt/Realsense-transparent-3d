@@ -18,6 +18,7 @@ from transparent3d.evaluation import make_mesh, split_mesh, raycast_silhouettes,
 from transparent3d.scene import write_json
 from transparent3d.quality import capture_quality, reconstruction_quality, geometry_view_split
 from transparent3d.mesh_regularization import normal_consistency
+from transparent3d.mesh_check import topology
 
 
 def mask_mse(prediction, target, alpha, valid=None):
@@ -165,6 +166,16 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     if config.rgb_rim_constraints:
         from transparent3d.rim_constraints import observed_rim
         rim=observed_rim(scene,training)
+        if rim.get('accepted') and config.silhouette_top_constraint:
+            # A shoulder or label ring must not cut off a neck that silhouettes require.
+            from transparent3d.geometry_router import contour_surface,RoutingPolicy
+            from transparent3d.top_bound import rim_is_top
+            # A 2 mm lattice is enough for a comparison with a 5 mm tolerance.
+            try:check=contour_surface(scene,training,policy=RoutingPolicy(fine_step_m=.002),cancelled=cancelled,constrain_top=True)[1]['top_constraint']
+            except ValueError as exc:check={'reason':str(exc)}
+            if not rim_is_top(rim,check):
+                rim=dict(rim,accepted=False,reason='silhouettes_need_matter_above_this_circle',
+                         silhouette_lower_bound_m=check['lower_bound_m'])
     ceiling_m=rim['height_m']+.001 if rim.get('accepted') else None
     from transparent3d.depth_constraints import reliable_depth,surface_depth_loss
     depth_evidence=reliable_depth(scene,training,cancelled=cancelled,allow_interior_depth=config.allow_interior_depth) if config.depth_weight else None
@@ -187,7 +198,9 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     # Volume comes from calibrated workspace dimensions, not a guessed 3D template.
     center_t = torch.tensor(center, device=device)
     scale_t=torch.as_tensor(scale,device=device,dtype=torch.float32)
-    if config.soft_hull_initialization:
+    if config.ray_fit:
+        initialize=lambda *a,**k:{'method':'training_silhouette_consensus_distance','steps':config.hull_initialization_steps}
+    elif config.soft_hull_initialization:
         from transparent3d.geotrans_initialization import initialize_soft_hull as initialize
     else:
         from transparent3d.initialization import initialize_hull as initialize
@@ -216,7 +229,23 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             if focus: v['coarse']=training_view(scene.views[index],scene.K,min(96,size),device,bounds)
             result.append(v)
         return result
-    for iteration in range(config.iterations+1):
+    ray_report={'enabled':False};floor_m=.001 if config.support_plane_weight else None
+    if config.ray_fit:
+        from transparent3d.ray_fit import fit as fit_rays,export_surface,EXPORT_STEP_M
+        def monitor(iteration):
+            # Training IoU for the progress bar and iou.csv; it selects nothing.
+            if iteration%100==0 or iteration==config.iterations-1:
+                with torch.no_grad():
+                    sdf,_=model(grid.points)
+                    if floor_m is not None:sdf=support_field(sdf,grid.points,center_t,scale_t)
+                    if ceiling_m is not None:sdf=ceiling_field(sdf,grid.points,center_t,scale_t,ceiling_m)
+                    checked=views if pose_model is None else [dict(v,pose=pose_model.pose(i)) for i,v in zip(training,views)]
+                    surface,faces=grid.surface(grid.points,sdf)
+                    iou_history.append({'iteration':iteration,'training_iou':image_iou(surface*scale_t+center_t,faces,checked) if len(faces) else 0.})
+            if progress:progress(iteration,config.iterations,iou_history[-1]['training_iou'])
+        history,ray_report=fit_rays(model,scene,training,center_t,scale_t,config,pose_model,floor_m,ceiling_m,cancelled,monitor)
+        ray_report=dict(ray_report,enabled=True)
+    for iteration in range(0 if config.ray_fit else config.iterations+1):
         if cancelled and cancelled():
             raise InterruptedError('Đã hủy tối ưu theo yêu cầu.')
         lr_factor=config.learning_rate_end_ratio+(1-config.learning_rate_end_ratio)*.5*(1+math.cos(math.pi*iteration/config.iterations))
@@ -339,19 +368,32 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
             if config.support_plane_weight:sdf=support_field(sdf,deformed,center_t,scale_t)
             if ceiling_m is not None:sdf=ceiling_field(sdf,deformed,center_t,scale_t,ceiling_m)
         grid_resolution=grid.resolution;narrow_band=dict(grid.report,enabled=True,coarse_resolution=config.grid_resolution)
-    # Intersections in float64 avoid rounding tiny neighbouring mesh edges together.
-    precise, triangles = grid.surface(deformed.detach().double(), sdf.detach().double())
-    vertices = (precise*scale_t.double()+center_t.double()).cpu().numpy()
-    mesh = make_mesh(vertices, triangles.cpu().numpy())
-    mesh,mesh_cleanup=clean_surface(mesh)
+    def exported(ceiling=None):
+        if config.ray_fit:return export_surface(model,center,scale,floor_m,ceiling if ceiling is not None else ceiling_m)
+        field=sdf if ceiling is None else ceiling_field(sdf,deformed,center_t,scale_t,ceiling)
+        # Intersections in float64 avoid rounding tiny neighbouring mesh edges together.
+        precise,triangles=grid.surface(deformed.detach().double(),field.detach().double())
+        return clean_surface(make_mesh((precise*scale_t.double()+center_t.double()).cpu().numpy(),triangles.cpu().numpy()))
+    mesh,mesh_cleanup=exported()
+    if config.ray_fit:ray_report['export']={k:mesh_cleanup[k] for k in ('lattice_step_mm','triangle_limit','triangles_before_quadric_decimation','filled_void_mm3')}
+    top={'applied':False,'reason':'disabled'}
+    if config.silhouette_top_constraint and mesh.has_triangles():
+        from transparent3d.top_bound import estimate_top
+        # Judge the fitted shape in the same corrected poses it was fitted to.
+        fitted=[copy.copy(scene.views[i]) for i in training]
+        if pose_model is not None:
+            for index,view in zip(training,fitted):view.pose=pose_model.pose(index).detach().cpu().numpy()
+        top=estimate_top(mesh,fitted,scene.K,rim)
+        if top['applied']:
+            ceiling_m=top['ceiling_m']
+            mesh,mesh_cleanup=exported(ceiling_m)
     detail={'accepted':False,'reason':'disabled'}
     detail_surface=None
     if config.refine_calibrated_contours:
         from transparent3d.contour_field import refine
         mesh,detail=refine(mesh,scene,training,center,scale,bool(config.support_plane_weight),ceiling_m,cancelled)
         if detail['accepted']:
-            vertices=np.asarray(mesh.vertices)
-            detail_surface={'vertices_m':torch.from_numpy(vertices.copy()),
+            detail_surface={'vertices_m':torch.from_numpy(np.asarray(mesh.vertices).copy()),
                             'faces':torch.from_numpy(np.asarray(mesh.triangles).copy())}
             detail['prior_cleanup']=mesh_cleanup
             mesh_cleanup=detail['cleanup']
@@ -361,6 +403,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
         o3d.io.write_point_cloud(str(directory/'validated_depth_points.ply'),cloud)
     if not mesh.has_triangles():
         raise ValueError('Mesh xuất rỗng.')
+    vertices=np.asarray(mesh.vertices)
     pose_corrections={'requested':bool(config.optimise_estimated_poses),'applied':False,
                       'reason':'Only original handheld RGB-D background estimates are eligible; calibrated, robot and already corrected poses stay fixed.'}
     input_pose_sources=sorted({v.pose_source for v in scene.views})
@@ -417,6 +460,7 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
     torch.save({'format': Transparent3DSDF.format_name, 'state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()},
                 'cell_size': model.cell_size, 'center_m': center.tolist(), 'scale_m': np.asarray(scale).tolist(),'narrow_band':narrow_band,
                 'frequency_bands':model.frequency_bands,'hidden_width':model.hidden_width,'mesh_grid_resolution':grid_resolution,
+                'iso_export_step_m':EXPORT_STEP_M if config.ray_fit else None,
                 'mesh_cleanup':mesh_cleanup,'refined_surface':detail_surface,'contour_refinement':detail,
                 'support_plane_clip_m':.001 if config.support_plane_weight else None,
                 'rgb_rim_ceiling_m':ceiling_m,
@@ -437,19 +481,22 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
               'mesh_cleanup':mesh_cleanup,
               'volume_estimation':bounds_report,
               'initialization':initialization,
+              'ray_fit':ray_report,
               'surface_evidence':evidence_report,
               'support_plane_clip_m':.001 if config.support_plane_weight else None,
               'renderer_camera_near_clip_m':.0101,
               'rgb_rim_constraint':rim,
               'rgb_rim_ceiling_m':ceiling_m,
+              'top_constraint':top,
               'depth_evidence':depth_evidence.report if depth_evidence is not None else {'status':'disabled'},
               'observability':{'scope':'silhouette_exterior_and_validated_depth_patches' if depth_evidence is not None and len(depth_evidence.view_ids) else 'silhouette_exterior',
                                'hidden_cavities_and_wall_thickness_verified':False,'unseen_real_object_generalization_verified':False},
               'input_pose_sources':input_pose_sources,
               'model': 'Transparent3DSDF_from_random_initialization', 'device': str(device),
-              'pretrained_weights_used': False, 'renderer': 'own_torch_edge_distance_surrogate',
+              'pretrained_weights_used': False, 'renderer': 'own_ray_minimum_of_signed_distance' if config.ray_fit else 'own_torch_edge_distance_surrogate',
               'reference': 'TORM Eq. 2–5, DOI 10.1109/LRA.2025.3632680',
-              'differences_from_paper': ['Project classical/own-trained segmentation replaces Grounding DINO and SAM',
+              'differences_from_paper': (['Silhouettes are compared as metric distances along camera rays of all training views; no mesh renderer in the loop',
+                                         'The surface is exported on an even lattice without learned vertex offsets'] if config.ray_fit else [])+['Project classical/own-trained segmentation replaces Grounding DINO and SAM',
                                          'Project PyTorch silhouette gradient surrogate',
                                          'Fourier features, MLP width and optimizer settings are project choices',
                                          'Optional bounded-volume/foreground crops; sampling and soft tails differ from full-image loss',
@@ -459,15 +506,16 @@ def reconstruct(scene, config, device_name, directory, progress=None, cancelled=
                                          'Opaque support-plane registration, locked tilt/height and table contact/nonpenetration constraints',
                                          'Optional training-only silhouette volume bounds and consistent RGB-D surface samples'],
               'selected_iteration':best_iteration if best_iteration is not None else config.iterations,
-              'mesh_grid_resolution':grid_resolution,'grid_cell_mm':(np.broadcast_to(scale,(3,))*2/grid_resolution*1000).tolist(),
+              'mesh_grid_resolution':None if config.ray_fit else grid_resolution,
+              'grid_cell_mm':[ray_report['export']['lattice_step_mm']]*3 if config.ray_fit else (np.broadcast_to(scale,(3,))*2/grid_resolution*1000).tolist(),
               'iterations': config.iterations, 'elapsed_seconds': round(time.perf_counter()-started, 3),
               'settings': config.to_dict(), 'per_view': per_view, 'median_iou': float(np.median(ious)),
               'mean_iou': float(np.mean(ious)), 'max_azimuth_gap_deg': preflight['max_azimuth_gap_deg'],
-              'watertight': mesh.is_watertight(), 'self_intersecting': mesh.is_self_intersecting(),
+              **dict(zip(('watertight', 'self_intersecting'), topology(mesh))),
               'object_count': len(objects), 'components': component_diagnostics(objects), 'optimizer_backtracks': retries,
               'optimizer_stability':{'cosine_end_ratio':config.learning_rate_end_ratio,'gradient_clip_norm':config.gradient_clip_norm,
                   'clipped_steps':clipped_steps,'maximum_gradient_norm_before_clip':maximum_gradient_norm,
-                  'final_learning_rate':optimizer.param_groups[0]['lr']},
+                  'final_learning_rate':ray_report.get('final_learning_rate',optimizer.param_groups[0]['lr'])},
               'workspace_edge_touched': bool(np.any(np.abs((vertices-center)/scale) > .98)),
               'extent_mm': (np.ptp(np.asarray(mesh.vertices), axis=0)*1000).tolist(),
               'surface_z_bounds_mm':(np.array([np.asarray(mesh.vertices)[:,2].min(),np.asarray(mesh.vertices)[:,2].max()])*1000).tolist(),
@@ -519,11 +567,12 @@ def _plot_history(directory, history, iou_history):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     figure = Figure(figsize=(11, 3.5), constrained_layout=True); FigureCanvasAgg(figure)
     losses, alpha, iou = figure.subplots(1, 3)
-    for key in ('total', 'mask', 'eikonal', 'normal_consistency', 'pose_prior','support_plane','validated_depth','edt','predicted_normal'):
+    for key in ('total', 'mask', 'silhouette', 'hidden_hull', 'eikonal', 'normal_consistency', 'pose_prior','support_plane','validated_depth','edt','predicted_normal'):
         if any(row.get(key,0) for row in history):
             losses.plot([v['iteration'] for v in history], [v.get(key,0) for v in history], label=key)
     losses.legend(); losses.set(xlabel='Step', ylabel='Raw loss terms')
-    alpha.plot([v['iteration'] for v in history], [v['alpha'] for v in history]); alpha.set(xlabel='Step', ylabel='Envelope alpha')
+    key,label=('alpha','Envelope alpha') if 'alpha' in history[0] else ('outline_error_mm','Median outline error (mm)')
+    alpha.plot([v['iteration'] for v in history], [v[key] for v in history]); alpha.set(xlabel='Step', ylabel=label)
     iou.plot([v['iteration'] for v in iou_history], [v['training_iou'] for v in iou_history]); iou.set(xlabel='Step', ylabel='Training IoU', ylim=(0, 1))
     figure.savefig(Path(directory)/'optimization.png', dpi=140)
 
@@ -538,6 +587,11 @@ def mesh_from_checkpoint(checkpoint, resolution=None, device_name='cpu'):
             raise ValueError('Mesh tinh chỉnh dùng lưới riêng. Bỏ resolution để khôi phục đúng bề mặt đã xuất.')
         surface=state['refined_surface']
         return make_mesh(surface['vertices_m'].numpy(),surface['faces'].numpy())
+    if state.get('iso_export_step_m') is not None:
+        from transparent3d.ray_fit import export_surface
+        model=Transparent3DSDF(state['cell_size'],state['frequency_bands'],state['hidden_width']).to(device);model.load_state_dict(state['state_dict'])
+        step=2*max(np.broadcast_to(state['scale_m'],(3,)))/resolution if resolution else state['iso_export_step_m']
+        return export_surface(model,state['center_m'],state['scale_m'],state.get('support_plane_clip_m'),state.get('rgb_rim_ceiling_m'),step)[0]
     band=state.get('narrow_band',{})
     grid = (None if resolution is None and band.get('enabled') else
             Tetrahedra(resolution or state.get('mesh_grid_resolution',state['settings']['grid_resolution']), device))

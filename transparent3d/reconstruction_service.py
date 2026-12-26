@@ -61,6 +61,10 @@ def run_reconstruction(source,config,device,out,checkpoint=None,*,masks_dir=None
     for record in records:
         check=validate_record(record,cfg.get('capture',{}).get('max_sync_skew_ms',20.))
         if check['errors']:raise ValueError('recapture_required: '+str(record.get('stem'))+' '+', '.join(check['errors']))
+    from transparent3d.pose_consistency import resolve_options
+    consistency_options=resolve_options(cfg.get('pose_consistency'))
+    from transparent3d.mask_reliability import resolve_options as resolve_reliability,triage_session,message as reliability_message
+    reliability_options=resolve_reliability(cfg.get('mask_reliability'))
     fit=FitConfig.from_dict(cfg['reconstruction'])
     if fit.allow_interior_depth:
         intr=read_json(source/'intrinsics.json')
@@ -83,16 +87,24 @@ def run_reconstruction(source,config,device,out,checkpoint=None,*,masks_dir=None
     write_json(out/'service.json',provenance)
     try:
         if cancelled and cancelled():raise InterruptedError('Cancelled before fitting')
+        reliability=triaged=None
         pose_file,_=prepare_scene_poses(source,out/'pose_refinement',cfg,checkpoint,cancelled=cancelled)
         if masks_dir is None:
             masks=predict_session(source,cfg,checkpoint,device,pose_file=pose_file,progress=segmentation_progress,cancelled=cancelled)
             if masks['cancelled']:raise InterruptedError('Segmentation cancelled')
-            if masks.get('failed'):raise ValueError(f"needs_review: failed masks: {masks['failed']}")
+            if reliability_options['enabled']:
+                # Accept, repair or drop masks by cross-view evidence; no hand editing.
+                triaged=triage_session(source,cfg,out/'mask_reliability',read_json(pose_file or source/'frames.json'),pose_file is not None,checkpoint,device,
+                    masks.get('failed'),cancelled,(lambda i,n,name:segmentation_progress(i,n,name)) if segmentation_progress else None)
+                reliability=triaged['report'];pose_file=triaged['pose_file'] or pose_file
+                provenance['mask_reliability']={k:reliability.get(k) for k in ('version','status','reasons','applied','trusted_before_alignment','trusted_before','accepted','repaired','dropped','missing_heldout','disagreeing_heldout','alignment')}
+            if masks.get('failed') and not (reliability and reliability['applied']):raise ValueError(f"needs_review: failed masks: {masks['failed']}"+(' · '+reliability_message(reliability) if reliability and reliability_message(reliability) else ''))
         if masks_dir:
             from transparent3d.geometry_router import load_sensor_scene
             scene=load_sensor_scene(source,out,checkpoint,cfg,device,masks_dir,cfg.get('allow_estimated_poses',False),pose_file=pose_file,reviewed=reviewed)
         else:
-            scene=load_scene(source,cfg,None,checkpoint,device,out,pose_file=pose_file)
+            used=triaged if triaged and triaged['masks_dir'] else dict(masks_dir=None,metadata=None,excluded=None)
+            scene=load_scene(source,cfg,used['masks_dir'],None if used['masks_dir'] else checkpoint,device,out,pose_file=pose_file,mask_metadata=used['metadata'],excluded=used['excluded'])
         if masks_dir:
             from transparent3d.table_dataset import apply_pseudo_confidence
             apply_pseudo_confidence(scene,masks_dir,read_json(source/'intrinsics.json'))
@@ -103,6 +115,9 @@ def run_reconstruction(source,config,device,out,checkpoint=None,*,masks_dir=None
             from transparent3d.scene import write_image
             index=prediction_index(source)
             for view in scene.views:
+                if triaged and triaged['masks_dir']:
+                    import cv2
+                    write_image(out/'predicted_masks'/(view.name+'.png'),cv2.imread(str(triaged['masks_dir']/(view.name+'.png')),0));continue
                 entry=index.get(view.name,{})
                 saved=cached_prediction(source,view.name,entry.get('context_sha256'))
                 if saved is None:raise ValueError('Segmentation cache changed before export')
@@ -114,7 +129,16 @@ def run_reconstruction(source,config,device,out,checkpoint=None,*,masks_dir=None
         provenance['unknown_coverage']={v.name:float((v.valid_mask==0).mean()) if v.valid_mask is not None else None for v in scene.views}
         provenance.update(training=[scene.views[i].name for i in train],heldout=[scene.views[i].name for i in held],
                           resolved_fit=fit.to_dict(),pose_file=str(pose_file) if pose_file else str(source/'frames.json'))
+        consistency=consistency_warning=None
+        if consistency_options['enabled']:
+            # Poses as given to fitting, before any silhouette-driven correction.
+            from transparent3d.pose_consistency import check_scene,message
+            consistency=check_scene(scene,consistency_options,cancelled);consistency_warning=message(consistency)
+            write_json(out/'pose_consistency.json',consistency)
+            provenance['pose_consistency']={k:consistency.get(k) for k in ('status','reasons','offset_mm','median_iou','suspect_views')}
         write_json(out/'service.json',provenance)
+        if consistency and consistency['status']=='inconsistent' and consistency_options['action']=='block':
+            raise ValueError('needs_review: '+consistency_warning)
         mesh,report=reconstruct_routed(scene,fit,device,out,progress,cancelled,
             mode=selected_mode,
             consensus_mode=consensus_mode,contour_on=contour_on,resolved_config=True)
@@ -127,6 +151,22 @@ def run_reconstruction(source,config,device,out,checkpoint=None,*,masks_dir=None
             quality=report.setdefault('quality',{})
             quality['status']='needs_review'
             quality.setdefault('reasons',[]).append('Capture metadata incomplete; unknown sensor evidence is not PASS.')
+        if consistency is not None:report['pose_consistency']=provenance['pose_consistency']
+        if reliability is not None:
+            report['mask_reliability']=provenance['mask_reliability'];note=reliability_message(reliability)
+            if note:
+                quality=report.setdefault('quality',{});reasons=quality.setdefault('reasons',[])
+                # A completed triage is information; missing trust is a reason to rescan.
+                reasons.append(note) if reliability['applied'] else reasons.insert(0,note)
+                if not reliability['applied'] or reliability['dropped'] or reliability['repaired']:quality['status']='needs_review'
+        if consistency_warning:
+            quality=report.setdefault('quality',{});quality['status']='needs_review'
+            quality['reasons']=[consistency_warning]+quality.get('reasons',[])
+        from transparent3d.top_bound import message as top_message
+        top_warning=top_message(report.get('top_constraint'))
+        if top_warning:
+            quality=report.setdefault('quality',{});quality['status']='needs_review'
+            quality.setdefault('reasons',[]).append(top_warning)
         provenance['status']=report.get('quality',{}).get('status','needs_review')
         report['service']=provenance;write_json(out/'service.json',provenance);write_json(out/'report.json',report)
         return mesh,report

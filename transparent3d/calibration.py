@@ -5,13 +5,15 @@ from scipy.spatial.transform import Rotation
 from transparent3d.geometry import validate_pose
 
 
-def unproject(pixels, depth_m, K, distortion=None):
-    rays = cv2.undistortPoints(np.asarray(pixels, np.float64).reshape(-1, 1, 2), K,
-                              np.asarray(distortion if distortion is not None else np.zeros(5))).reshape(-1, 2)
+def unproject(pixels, depth_m, K, distortion=None, distortion_model='brown_conrady'):
+    from transparent3d.geotrans_geometry import camera_rays
+    rays = camera_rays(np.asarray(pixels, np.float64).reshape(-1, 1, 2), K,
+                       np.asarray(distortion if distortion is not None else np.zeros(5)), distortion_model)
     return np.column_stack((rays, np.ones(len(rays))))*np.asarray(depth_m)[:, None]
 
 
-def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radius=90):
+def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radius=90,
+                distortion_model='brown_conrady'):
     """Select the future object's centre on an EMPTY opaque table; robust plane in metres.
 
     Table +z points towards the camera, +x follows projected image-right. This is a
@@ -28,7 +30,7 @@ def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radi
     pixels = np.column_stack((xx[good], yy[good])); z = z[good]
     if len(z) < 200: raise ValueError('Không đủ depth trên mặt bàn đục. Dọn vùng tâm trước khi đặt vật.')
     rng = np.random.default_rng(17); keep = rng.choice(len(z), min(2500, len(z)), replace=False)
-    points = unproject(pixels[keep], z[keep], K, distortion)
+    points = unproject(pixels[keep], z[keep], K, distortion, distortion_model)
     best = np.zeros(len(points), bool)
     for _ in range(120):
         a, b, c = points[rng.choice(len(points), 3, replace=False)]
@@ -43,7 +45,7 @@ def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radi
     if singular[1]/np.sqrt(len(selected)) < .015: raise ValueError('Vùng mặt bàn quá nhỏ/hẹp.')
     normal = vectors[-1]
     if normal@centroid > 0: normal = -normal
-    ray = unproject([[x, y]], [1.], K, distortion)[0]
+    ray = unproject([[x, y]], [1.], K, distortion, distortion_model)[0]
     if abs(normal@ray)/np.linalg.norm(ray) < .25: raise ValueError('Góc nhìn mặt bàn quá xiên.')
     origin = ray*(normal@centroid)/(normal@ray)
     nearby = z[(pixels[:,0]-x)**2+(pixels[:,1]-y)**2 < 15**2]
@@ -56,6 +58,7 @@ def table_frame(depth, K, depth_scale, center_pixel, distortion=None, patch_radi
     return pose, {'method':'opaque_table_depth_RANSAC', 'inlier_fraction':float(best.mean()),
                   'plane_rms_mm':float(np.sqrt(np.mean(residual**2))*1000),
                   'origin_pixel':[x,y], 'depth_scale_m':float(depth_scale),
+                  'distortion_model':distortion_model,
                   'metric_accuracy_independently_verified':False}
 
 

@@ -5,6 +5,14 @@
 
 [Hình tổng thể và trạng thái thực tế từng khối](PROJECT_OVERVIEW.md).
 
+Profile GeoTrans hiện dùng `pose_refinement.support_plane_region: local_origin`
+cho mặt đỡ nhỏ hoặc kê cao. Chọn vùng depth nền đục quanh origin bàn trống, ngoài
+workspace kính; RANSAC fit trên 80% pixel và kiểm tra 20% pixel giữ lại. Giữ ngưỡng
+ít nhất 80% view có mặt đỡ, không dùng mask thủ công để fit pose và không coi pose
+đã qua kiểm tra là ground truth. `global` giữ cách tìm mặt phẳng toàn vùng trước
+đây. Nếu cung cấp mask đã sửa để thử hình học, phải ghi rõ lượt reviewed diagnostic;
+không báo đó là kết quả phân đoạn tự động hoặc dùng số đo vật để scale mesh.
+
 **Thực nghiệm học trên D455 và chuyển sang TORM:** xem
 [quy trình, split, ablation và giới hạn](GEOTRANS_REAL_ADAPTATION.md).
 BR-TEM/ABR hiện đã có nhánh thích nghi cảnh thật 30/10/10 góc, 400 bước;
@@ -420,6 +428,10 @@ Script in cần ReportLab, chạy Python có ReportLab cục bộ. In đúng 100
 Nếu PDF/layout đã có thì dùng lại; script từ chối ghi đè bảng có thể đã được đo.
 Giữ bảng phẳng, cố định với vật; camera di chuyển, không xoay vật độc lập trên bảng.
 Đặt vật ở vùng trống giữa bảng và giữ ít nhất ba marker nhìn rõ quanh ngoài ROI.
+Sau phân đoạn, hệ thống đo độ khớp mask–pose giữa các góc; bước này không phát hiện bảng
+in sai tỉ lệ. Xem `docs/POSE_CONSISTENCY.md`.
+Chiều cao đỉnh vật và chỏm giả của visual hull: xem `docs/TOP_HEIGHT_BOUND.md`.
+Tự nhận, sửa, bỏ mask và bù trôi pose trước khi dựng: xem `docs/MASK_RELIABILITY.md`.
 
 Tab 1 vẫn dùng thao tác chọn tâm hiện có. Profile ArUco giải pose bảng trước, giao
 tia qua pixel được chọn với mặt phẳng bảng để đặt world origin, giữ trục x/y/z của

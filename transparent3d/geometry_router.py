@@ -7,6 +7,7 @@ from scipy.ndimage import gaussian_filter,binary_erosion,binary_dilation
 from transparent3d.contour_field import consensus,azimuth_sectors,extract_surface,stabilize_round_sections
 from transparent3d.quality import geometry_view_split
 from transparent3d.scene import write_json
+from transparent3d.mesh_check import topology
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ def inspect_support(scene,stride=5,policy=RoutingPolicy(),cancelled=None):
     return info,axes,legacy
 
 
-def contour_surface(scene,training,mode='rank_trim',stabilize=False,policy=RoutingPolicy(),cancelled=None):
+def contour_surface(scene,training,mode='rank_trim',stabilize=False,policy=RoutingPolicy(),cancelled=None,constrain_top=False,rim=None):
     views=[scene.views[i] for i in training];r=scene.radius*1.4
     axes=[np.arange(-r,r,.003,dtype='f'),np.arange(-r,r,.003,dtype='f'),np.arange(-.03,scene.height*1.2,.003,dtype='f')]
     field=np.maximum(consensus(axes,views,scene.K,cancelled,mode=mode),-axes[2]-.001)
@@ -81,8 +82,12 @@ def contour_surface(scene,training,mode='rank_trim',stabilize=False,policy=Routi
     if stabilize:field,count=stabilize_round_sections(field,axes)
     field=np.maximum(field,-axes[2]-.001)
     if any(np.take(field,[0,-1],axis=k).min()<=0 for k in range(3)):raise ValueError('Truncated contour field')
-    mesh,cleanup=extract_surface(field,axes)
-    return mesh,dict(consensus_mode=mode,contour_stabilization=stabilize,eligible_slices=count,cleanup=cleanup,
+    mesh,cleanup=extract_surface(field,axes);top=None
+    if constrain_top:
+        from transparent3d.top_bound import estimate_top
+        top=estimate_top(mesh,views,scene.K,rim)
+        if top['applied']:mesh,cleanup=extract_surface(np.maximum(field,axes[2]-top['ceiling_m']),axes)
+    return mesh,dict(top_constraint=top or dict(applied=False,reason='disabled'),consensus_mode=mode,contour_stabilization=stabilize,eligible_slices=count,cleanup=cleanup,
         step_mm=policy.fine_step_m*1000,bounds_m=[low.tolist(),high.tolist()],no_reference_or_GT=True)
 
 
@@ -104,9 +109,15 @@ def reconstruct_routed(scene,config,device,directory,progress=None,cancelled=Non
     if selected=='contour_field':
         try:
             train,_=geometry_view_split(scene.views,config.holdout_stride)
-            mesh,info=contour_surface(scene,train,consensus_mode,contour_on,cancelled=cancelled)
+            rim=None
+            if config.silhouette_top_constraint and config.rgb_rim_constraints:
+                from transparent3d.rim_constraints import observed_rim
+                rim=observed_rim(scene,train)
+            mesh,info=contour_surface(scene,train,consensus_mode,contour_on,cancelled=cancelled,
+                constrain_top=config.silhouette_top_constraint,rim=rim)
+            if rim is not None:info['rgb_rim_constraint']=rim
             # Never publish disconnected artifacts through the automatic route.
-            if not mesh.is_watertight() or mesh.is_self_intersecting() or len(mesh.cluster_connected_triangles()[1])!=1:
+            if topology(mesh)!=(True,False) or len(mesh.cluster_connected_triangles()[1])!=1:
                 raise ValueError('Contour output failed topology/component guard')
             o3d.io.write_triangle_mesh(str(directory/'mesh.ply'),mesh)
             report=dict(info,device=device,median_iou=None,object_count=1,watertight=True,self_intersecting=False,elapsed_seconds=0.,routing=decision)
@@ -155,7 +166,8 @@ def load_sensor_scene(path,out,checkpoint,config,device='cpu',masks_dir=None,all
         roi=cv2.imread(str(path/'roi'/(name+'.png')),0)
         if roi is None:roi=workspace_roi(image.shape[:2],pose,K,w['radius_m'],w['height_m'])
         if masks_dir:
-            mask=cv2.imread(str(Path(masks_dir)/(name+'.png')),0);provenance=dict(method='explicit_predicted_mask')
+            mask=cv2.imread(str(Path(masks_dir)/(name+'.png')),0)
+            provenance=dict(method='explicit_reviewed_mask' if reviewed else 'explicit_predicted_mask')
         else:
             maps=None
             if net.model.input_channels==7:
@@ -179,4 +191,6 @@ def load_sensor_scene(path,out,checkpoint,config,device='cpu',masks_dir=None,all
             if depth is not None:depth=cv2.remap(depth,a,b,cv2.INTER_NEAREST)
         views.append(View(name,image,mask,pose,provenance,pose_source=source,sequence_index=row.get('sequence_index',i),depth_m=depth,
             geometry_holdout=row.get('geometry_holdout',bool(config['reconstruction'].get('holdout_stride',5) and len(records)>=10 and row.get('sequence_index',i)%config['reconstruction'].get('holdout_stride',5)==config['reconstruction'].get('holdout_stride',5)-1))))
-    return Scene(K,views,w['radius_m'],w['height_m'])
+    refinement_path=Path(pose_file).parent/'report.json' if pose_file is not None else None
+    refinement=read_json(refinement_path) if refinement_path is not None and refinement_path.is_file() else {}
+    return Scene(K,views,w['radius_m'],w['height_m'],pose_refinement=refinement)

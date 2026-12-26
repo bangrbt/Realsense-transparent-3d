@@ -9,12 +9,13 @@ from transparent3d.geotrans_training import binary_metrics
 from transparent3d.evaluation import surface_metrics,raycast_silhouettes,component_diagnostics,split_mesh
 from transparent3d.quality import geometry_view_split
 from transparent3d.mesh_preview import OrthographicPreview
+from transparent3d.mesh_check import topology as topology_of
 FONT='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
 
 
 def topology(mesh):
     return dict(vertices=len(mesh.vertices),triangles=len(mesh.triangles),components=len(mesh.cluster_connected_triangles()[1]),
-        watertight=bool(mesh.is_watertight()),self_intersecting=bool(mesh.is_self_intersecting()),
+        **dict(zip(('watertight','self_intersecting'),topology_of(mesh))),
         self_intersection_pairs=len(mesh.get_self_intersecting_triangles()),
         boundary_or_nonmanifold_edges=len(mesh.get_non_manifold_edges(allow_boundary_edges=False)),
         bbox_min_m=np.asarray(mesh.vertices).min(0).tolist(),bbox_max_m=np.asarray(mesh.vertices).max(0).tolist(),

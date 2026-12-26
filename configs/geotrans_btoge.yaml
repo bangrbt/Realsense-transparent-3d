@@ -9,6 +9,7 @@ segmentation:
     allow_cross_scene_adapter: false
     apply_geometry_updates: false
 reconstruction:
+  ray_fit: false # Giữ nguyên vòng tối ưu của thí nghiệm B-TOGE
   iterations: 600
   grid_resolution: 40
   fine_grid_resolution: 64

@@ -1,6 +1,7 @@
 """Mesh/point metrics in known world coordinates; never use glass raw depth as GT."""
 import numpy as np
 import open3d as o3d
+from transparent3d.mesh_check import topology
 
 
 def height_metrics(mesh, measured_height_mm):
@@ -49,7 +50,7 @@ def clean_surface(mesh):
     if drop.any() and not drop.all():
         working.remove_triangles_by_mask(drop);working.remove_unreferenced_vertices()
     else:removed=[]
-    if working.is_watertight() and not working.is_self_intersecting():
+    if topology(working) == (True, False):
         info.update(triangles_after=len(working.triangles),removed_numerical_components=removed)
         return working,info
     component_count=len(working.cluster_connected_triangles()[1])
@@ -57,7 +58,7 @@ def clean_surface(mesh):
         candidate=o3d.geometry.TriangleMesh(working)
         candidate.merge_close_vertices(tolerance)
         candidate.remove_degenerate_triangles();candidate.remove_duplicated_triangles();candidate.remove_unreferenced_vertices()
-        if (candidate.is_watertight() and not candidate.is_self_intersecting() and
+        if (topology(candidate) == (True, False) and
                 len(candidate.cluster_connected_triangles()[1])==component_count):
             candidate.compute_vertex_normals()
             info.update(weld_tolerance_m=tolerance,triangles_after=len(candidate.triangles),removed_numerical_components=removed)

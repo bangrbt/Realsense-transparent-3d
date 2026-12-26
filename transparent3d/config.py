@@ -61,6 +61,7 @@ class FitConfig:
     hull_initialization_steps: int = 0
     soft_hull_initialization: bool = False
     rgb_rim_constraints: bool = False
+    silhouette_top_constraint: bool = False
     learning_rate_end_ratio: float = 1.
     gradient_clip_norm: float = 0.
     allow_interior_depth: bool = False
@@ -70,6 +71,11 @@ class FitConfig:
     narrow_band_export_resolution: int = 0
     narrow_band_epsilon: float = .12
     refine_calibrated_contours: bool = False
+    ray_fit: bool = False
+    rays_per_step: int = 4096
+    hull_anchor_weight: float = .1
+    ray_eikonal_weight: float = .1
+    ray_smooth_weight: float = .5
 
     def validate(self):
         if not isinstance(self.optimise_fiducial_poses, bool):
@@ -78,6 +84,8 @@ class FitConfig:
             raise ValueError('Giới hạn pose cần translation (0,0.05] mét và rotation (0,5] độ.')
         if not isinstance(self.soft_hull_initialization, bool):
             raise ValueError('soft_hull_initialization phải là true hoặc false.')
+        if not isinstance(self.silhouette_top_constraint, bool):
+            raise ValueError('silhouette_top_constraint phải là true hoặc false.')
         if not isinstance(self.refine_calibrated_contours, bool):
             raise ValueError('refine_calibrated_contours phải là true hoặc false.')
         if not 6 <= self.grid_resolution <= 96 or not 1 <= self.iterations <= 20000:
@@ -107,6 +115,12 @@ class FitConfig:
         if self.narrow_band_export_resolution and not self.grid_resolution<=self.narrow_band_export_resolution<=96:
             raise ValueError('Narrow-band export cần độ phân giải từ lưới coarse đến 96.')
         if not 0<self.narrow_band_epsilon<1:raise ValueError('Narrow-band epsilon cần thuộc (0,1).')
+        if not isinstance(self.ray_fit, bool):
+            raise ValueError('ray_fit phải là true hoặc false.')
+        if not 256 <= self.rays_per_step <= 65536 or min(self.hull_anchor_weight, self.ray_eikonal_weight, self.ray_smooth_weight) < 0:
+            raise ValueError('rays_per_step cần 256–65536 và trọng số ray fit không âm.')
+        if self.ray_fit and max(self.depth_weight, self.predicted_normal_weight, self.refractive_weight) > 0:
+            raise ValueError('ray_fit chỉ dùng silhouette; đặt depth_weight, predicted_normal_weight và refractive_weight bằng 0 hoặc tắt ray_fit.')
         return self
 
     @classmethod
